@@ -71,13 +71,13 @@ go(0);
 function finish({ connected, ssid, ip, host, ap, clock }) {
   const list = [];
   list.push(['✓', `Lumen OS ${manifest?.version || ''} installed`]);
-  if (connected) list.push(['📶', `On Wi-Fi <b>${esc(ssid)}</b> at ${esc(ip)}`]);
+  if (connected) list.push(['📶', `On Wi-Fi <b>${esc(ssid)}</b> at <a href="http://${esc(ip)}/" target="_blank">http://${esc(ip)}/</a>`]);
   else list.push(['📡', `Setup network <b>${esc(ap || 'Lumen-XXXX')}</b> is on: join it, then open http://192.168.4.1`]);
   if (clock) list.push(['🕒', `Clock set · ${esc(clock)}`]);
   $('done-list').innerHTML = list.map(([i, t]) => `<li><span>${i}</span><span>${t}</span></li>`).join('');
   $('done-text').textContent = connected ? 'Open the desktop from any device on your network.' : 'Connect to the device\'s own network to finish setting it up.';
   $('done-link').innerHTML = connected
-    ? `<a class="go" href="http://${esc(ip)}/" target="_blank">Open Lumen OS →</a><p class="status" style="margin:10px 0 0">or http://${esc(host)}.local/</p>`
+    ? `<a class="go" href="http://${esc(ip)}/" target="_blank">Open Lumen OS →</a><p class="status" style="margin:10px 0 0">or <a href="http://${esc(host)}.local/" target="_blank">http://${esc(host)}.local/</a></p>`
     : '';
   enable(3);
   go(3);
@@ -431,7 +431,7 @@ $('install').onclick = async () => {
       // scan by themselves. The list shows right away that a scan is coming.
       setDevice('busy', 'Your Device', 'Lumen OS is starting up…');
       showScanning('Your device is starting up; the scan begins automatically.');
-      setTimeout(() => chooseDevice(), 3500);
+      setTimeout(() => chooseDevice({ afterInstall: true }), 3500);
     }
   } catch (e) {
     logLine('Error: ' + (e.message || e));
@@ -454,13 +454,14 @@ function step(text) { $(stepEl).innerHTML = text ? `<span class="spin-sm"></span
 // ---- 1. Device: the USB port of a device running Lumen OS
 let deviceReady = false, deviceBusy = false;
 let devAction = 'choose';            // what the device card's button does: choose | install
-function setDevice(state, title, sub) {
+function setDevice(state, title, sub, subIsHtml = false) {
   const box = $('dev');
   box.classList.toggle('ready', state === 'ready');
   $('dev-title').textContent = title;
   const s = $('dev-sub');
   s.className = state === 'error' ? 'err' : '';
-  s.innerHTML = state === 'busy' ? `<span class="spin-sm"></span>${esc(sub)}` : esc(sub);
+  const body = subIsHtml ? sub : esc(sub);
+  s.innerHTML = state === 'busy' ? `<span class="spin-sm"></span>${body}` : body;
   const b = $('dev-choose');
   b.disabled = state === 'busy';
   b.textContent = state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device';
@@ -492,20 +493,53 @@ function wifiTabShown() {
   if (loader && port && !probing && hasLumen !== false && !deviceReady && !deviceBusy) chooseDevice();
 }
 
-// Open the device's REPL (asking for the port if none is chosen yet), show
-// what it is connected to, then scan for networks.
-async function chooseDevice() {
+const devTitle = (w) => (w.host ? `${w.host}.local` : 'Lumen OS Device');
+const ipLink = (w) => `<a href="http://${esc(w.ip)}/" target="_blank">http://${esc(w.ip)}/</a>`;
+
+// Right after a restart (installing, or opening the port on boards whose
+// USB chip resets them) the device is still joining its saved network: keep
+// asking for a while before saying it isn't connected. show(seconds left).
+async function waitJoin(w, show, limit = 30000) {
+  const t0 = Date.now();
+  while (!w.connected && w.ssid && Date.now() - t0 < limit) {
+    show(Math.ceil((limit - (Date.now() - t0)) / 1000));
+    await sleep(1200);
+    w = await wifiStatus();
+  }
+  return w;
+}
+
+// On Wi-Fi: say so, with its address. advance: go on to the Done step.
+async function wifiJoined(w, advance) {
+  $('ap-name').textContent = w.ap_ssid || 'Lumen-XXXX';
+  setDevice('ready', devTitle(w), `On Wi-Fi “${esc(w.ssid)}” at ${ipLink(w)}`, true);
+  msg($('wifi-result'), `<b>Connected!</b> The device is on <b>${esc(w.ssid)}</b> at ${ipLink(w)}<br><br>
+    <a href="http://${esc(w.ip)}/" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600">Open Lumen OS →</a>
+    <span class="sub" style="margin-left:10px">or <a href="http://${esc(w.host)}.local/" target="_blank">http://${esc(w.host)}.local/</a></span>`, 'ok');
+  markDone(2);
+  if (advance) finish({ connected: true, ssid: w.ssid, ip: w.ip, host: w.host, clock: await setClock() });
+}
+
+// Open the device's REPL (asking for the port if none is chosen yet) and
+// show its Wi-Fi: once it has joined its saved network, its address; if it
+// can't, a scan to pick one. afterInstall: on success, go on to Done.
+async function chooseDevice({ afterInstall = false } = {}) {
   setDevice('busy', 'Connecting…', 'Opening the USB port…');
   stepEl = 'dev-sub';
   try {
     await openSerial();
     step('Waiting for Lumen OS…');
-    const w = await wifiStatus();
+    let w = await wifiStatus();
     $('ap-name').textContent = w.ap_ssid || 'Lumen-XXXX';
-    setDevice('ready', w.host ? `${w.host}.local` : 'Lumen OS Device',
-      w.connected ? `On Wi-Fi “${w.ssid}” at ${w.ip}. Pick a network below to change it.`
-        : w.ssid ? `Not on Wi-Fi: “${w.ssid}” is saved but not connected.` : 'Not on Wi-Fi yet.');
+    w = await waitJoin(w, (left) => setDevice('busy', devTitle(w), `Joining “${w.ssid}”… (up to ${left} s)`));
     stepEl = 'scan-status';
+    if (w.connected) {
+      await wifiJoined(w, afterInstall);
+      return;
+    }
+    setDevice('ready', devTitle(w), w.ssid
+      ? `Not on Wi-Fi: couldn’t join “${w.ssid}” within 30 seconds. Pick the network below and enter its password again.`
+      : 'Not on Wi-Fi yet. Pick a network below.');
     $('wifi-scan').click();
   } catch (e) {
     stepEl = 'scan-status';
@@ -716,24 +750,10 @@ async function checkWifi() {
   step('Checking the connection…');
   const ask = wifiStatus;
   let w = await ask();
-  // Opening the USB port restarts many devices (their auto-reset circuit), and
-  // right after a restart the device is still joining its network: keep asking
-  // for a while before saying it isn't connected.
-  const t0 = Date.now(), LIMIT = 30000;
-  while (!w.connected && w.ssid && Date.now() - t0 < LIMIT) {
-    const left = Math.ceil((LIMIT - (Date.now() - t0)) / 1000);
-    msg($('wifi-result'), `<span class="spin-sm"></span> Waiting for the device to join <b>${esc(w.ssid)}</b>… (up to ${left} s)`, 'ok');
-    await sleep(1000);
-    w = await ask();
-  }
+  w = await waitJoin(w, (left) => msg($('wifi-result'), `<span class="spin-sm"></span> Waiting for the device to join <b>${esc(w.ssid)}</b>… (up to ${left} s)`, 'ok'));
   $('ap-name').textContent = w.ap_ssid;
   if (w.connected) {
-    msg($('wifi-result'), `<b>All set!</b> Connected to <b>${esc(w.ssid)}</b>.<br><br>
-      <a href="http://${esc(w.ip)}/" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600">Open Lumen OS →</a>
-      <span class="sub" style="margin-left:10px">or http://${esc(w.host)}.local/</span>`, 'ok');
-    markDone(2);
-    setDevice('ready', w.host ? `${w.host}.local` : 'Lumen OS Device', `On Wi-Fi “${w.ssid}” at ${w.ip}.`);
-    finish({ connected: true, ssid: w.ssid, ip: w.ip, host: w.host, clock: await setClock() });
+    await wifiJoined(w, true);
   } else {
     msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: the device could not join “${esc(w.ssid)}” within 30 seconds. Check the password and that the router is in range, then save it again` : ' yet: choose a network above'}. Its setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.
       <div style="margin-top:10px"><button type="button" class="small" id="wifi-recheck">Check Again</button></div>`, 'warn');
