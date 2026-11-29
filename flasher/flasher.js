@@ -58,6 +58,7 @@ function go(n) {
     viewport.style.height = 'auto';
     panels.forEach((p) => p.classList.remove('leaving'));
   }, 520);
+  if (n === 2) wifiTabShown();
 }
 const enable = (n) => { tabs[n].disabled = false; };
 const markDone = (n) => tabs[n].classList.add('done');
@@ -139,6 +140,7 @@ const manualPorts = new WeakSet();          // ports that needed BOOT + EN this 
 
 // (Re)open the bootloader connection on the already-chosen port.
 async function openLoader(speed) {
+  await closeSerial();               // the Wi-Fi step may have the port open for Lumen OS
   await closeLoader();
   transport = new Transport(port, true);
   loader = new ESPLoader({ transport, baudrate: speed, terminal, debugLogging: false });
@@ -273,6 +275,7 @@ $('connect').onclick = async () => {
     $('conn-status').textContent = 'Connected';
     $('disconnect').hidden = false;
     markDone(0);
+    showConnectedDevice(mac);           // refined below once we know whether Lumen OS is on it
     enable(1);
     go(1);
     if (!build) {
@@ -291,8 +294,11 @@ $('connect').onclick = async () => {
       return;
     }
     $('install').disabled = false;
-    const found = await findLumen(build);
+    probing = true;                     // reading its flash: the Wi-Fi step waits for this
+    const found = await findLumen(build).finally(() => { probing = false; });
     const note = showInstallOptions(found);
+    showConnectedDevice(mac);
+    if (current === 2) wifiTabShown();  // the Wi-Fi step was opened while we were reading
     $('fw-desc').textContent = [note, family === 'ESP32-C3' ? 'ESP32-C3 has a single core: MicroPython shares it with the OS at a lower priority.' : ''].filter(Boolean).join(' ');
     $('fw-desc').hidden = !$('fw-desc').textContent;
     $('fw-size').textContent = `${(build.size / 1048576).toFixed(2)} MB`;
@@ -359,7 +365,11 @@ $('install').onclick = async () => {
 
     for (let attempt = 1; ; attempt++) {
       try {
-        if (!loader) await openLoader(baud);
+        if (!loader) {
+          // Back from the Wi-Fi step (Lumen OS running): into the bootloader again.
+          if (manualPorts.has(port)) await connectByHand();
+          else await openLoader(baud);
+        }
         if (erase && !erased) {
           const t0 = performance.now();
           const tick = setInterval(() => {
@@ -442,7 +452,8 @@ let stepEl = 'scan-status';
 function step(text) { $(stepEl).innerHTML = text ? `<span class="spin-sm"></span>${esc(text)}` : ''; }
 
 // ---- 1. Device: the USB port of a device running Lumen OS
-let deviceReady = false;
+let deviceReady = false, deviceBusy = false;
+let devAction = 'choose';            // what the device card's button does: choose | install
 function setDevice(state, title, sub) {
   const box = $('dev');
   box.classList.toggle('ready', state === 'ready');
@@ -454,8 +465,31 @@ function setDevice(state, title, sub) {
   b.disabled = state === 'busy';
   b.textContent = state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device';
   b.classList.toggle('primary', state !== 'ready');
+  devAction = 'choose';
+  deviceBusy = state === 'busy';
   deviceReady = state === 'ready';
   $('wifi-net').disabled = !deviceReady;
+}
+
+// Connected on the Connect tab: that is the device here too. It sits in its
+// bootloader until the Wi-Fi tab is opened, which starts Lumen OS on it.
+function showConnectedDevice(mac) {
+  if (deviceReady || deviceBusy) return;
+  const title = chipName.replace(/\s*\(.*$/, '') + (mac && mac !== '?' ? ` · ${mac}` : '');
+  if (hasLumen === false) {
+    setDevice('idle', title, 'Connected over USB, but Lumen OS isn’t installed on it yet. Install it first, then set up Wi-Fi here.');
+    $('dev-choose').textContent = 'Go to Install';
+    devAction = 'install';
+  } else {
+    setDevice('idle', title, 'Connected over USB. Its Wi-Fi settings load when you open this step.');
+  }
+}
+
+// Opening this tab with a device connected on the Connect tab: start Lumen
+// OS on it and show its Wi-Fi right away (unless it has no Lumen OS yet).
+let probing = false;
+function wifiTabShown() {
+  if (loader && port && !probing && hasLumen !== false && !deviceReady && !deviceBusy) chooseDevice();
 }
 
 // Open the device's REPL (asking for the port if none is chosen yet), show
@@ -483,6 +517,7 @@ async function chooseDevice() {
 }
 
 $('dev-choose').onclick = async () => {
+  if (devAction === 'install') { go(1); return; }
   if (deviceReady) {                  // "Change": pick another port
     await closeSerial();
     port = null;
@@ -503,7 +538,8 @@ async function openSerial() {
   if (serialWriter) return;
   // "Connect" (tab 1) left the device in its bootloader: restart it into Lumen.
   if (loader) {
-    step('Restarting the device into Lumen OS…');
+    // Boards that needed BOOT + EN usually can't be restarted from here either.
+    step(manualPorts.has(port) ? 'Press RESET (EN) on the board to start Lumen OS…' : 'Restarting the device into Lumen OS…');
     try { await loader.after('hard_reset', usbOtg); } catch { /* reset by hand if needed */ }
     await closeLoader();
     await sleep(usbOtg ? 300 : 3000);
