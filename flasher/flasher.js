@@ -62,6 +62,9 @@ function go(n) {
 const enable = (n) => { tabs[n].disabled = false; };
 const markDone = (n) => tabs[n].classList.add('done');
 tabs.forEach((t, i) => t.onclick = () => go(i));
+// The track slides by transform; focusing something in another panel would
+// scroll the clipped viewport sideways instead, so keep it at the start.
+viewport.addEventListener('scroll', () => { if (viewport.scrollLeft) viewport.scrollLeft = 0; });
 go(0);
 
 function finish({ connected, ssid, ip, host, ap, clock }) {
@@ -410,15 +413,15 @@ $('install').onclick = async () => {
     await sleep(900);
     go(2);
     if (usbOtg) {
-      msg($('wifi-result'), 'This device uses native USB, so it reconnects as a new port after restarting. Click <b>Scan for networks</b> and pick the port again.', 'warn');
-      $('wifi-scan').focus();
+      // Native USB: it comes back as a new port, which only the user can pick.
+      setDevice('idle', 'Choose the Device Again', 'It restarted and came back as a new USB port. Choose it to continue.');
+      $('dev-choose').focus();
     } else {
-      // Same port as before: give Lumen OS a moment to boot, then scan.
-      // Same port as before: give Lumen OS a moment to boot, then scan. The
-      // list shows right away that a scan is coming, so nobody waits wondering.
+      // Same port as before: give Lumen OS a moment to boot, then connect and
+      // scan by themselves. The list shows right away that a scan is coming.
+      setDevice('busy', 'Your Device', 'Lumen OS is starting up…');
       showScanning('Your device is starting up; the scan begins automatically.');
-      $('scan-status').innerHTML = '<span class="spin-sm"></span>Starting the scan…';
-      setTimeout(() => $('wifi-scan').click(), 3500);
+      setTimeout(() => chooseDevice(), 3500);
     }
   } catch (e) {
     logLine('Error: ' + (e.message || e));
@@ -433,8 +436,66 @@ $('install').onclick = async () => {
 // ---------------------------------------------------------------- serial REPL (Wi-Fi setup)
 const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what)), ms))]);
 
-// Progress for the Wi-Fi tab ("Opening the port…").
-function step(text) { $('scan-status').innerHTML = text ? `<span class="spin-sm"></span>${esc(text)}` : ''; }
+// Progress for the Wi-Fi tab ("Opening the port…"): shown under the device
+// while choosing it, next to the scan button otherwise.
+let stepEl = 'scan-status';
+function step(text) { $(stepEl).innerHTML = text ? `<span class="spin-sm"></span>${esc(text)}` : ''; }
+
+// ---- 1. Device: the USB port of a device running Lumen OS
+let deviceReady = false;
+function setDevice(state, title, sub) {
+  const box = $('dev');
+  box.classList.toggle('ready', state === 'ready');
+  $('dev-title').textContent = title;
+  const s = $('dev-sub');
+  s.className = state === 'error' ? 'err' : '';
+  s.innerHTML = state === 'busy' ? `<span class="spin-sm"></span>${esc(sub)}` : esc(sub);
+  const b = $('dev-choose');
+  b.disabled = state === 'busy';
+  b.textContent = state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device';
+  b.classList.toggle('primary', state !== 'ready');
+  deviceReady = state === 'ready';
+  $('wifi-net').disabled = !deviceReady;
+}
+
+// Open the device's REPL (asking for the port if none is chosen yet), show
+// what it is connected to, then scan for networks.
+async function chooseDevice() {
+  setDevice('busy', 'Connecting…', 'Opening the USB port…');
+  stepEl = 'dev-sub';
+  try {
+    await openSerial();
+    step('Waiting for Lumen OS…');
+    const w = await wifiStatus();
+    $('ap-name').textContent = w.ap_ssid || 'Lumen-XXXX';
+    setDevice('ready', w.host ? `${w.host}.local` : 'Lumen OS Device',
+      w.connected ? `On Wi-Fi “${w.ssid}” at ${w.ip}. Pick a network below to change it.`
+        : w.ssid ? `Not on Wi-Fi: “${w.ssid}” is saved but not connected.` : 'Not on Wi-Fi yet.');
+    stepEl = 'scan-status';
+    $('wifi-scan').click();
+  } catch (e) {
+    stepEl = 'scan-status';
+    $('nets').hidden = true;
+    await closeSerial();
+    port = null;                      // so "Try Again" asks for the port
+    setDevice('error', 'Could Not Reach the Device', e.message || String(e));
+  }
+}
+
+$('dev-choose').onclick = async () => {
+  if (deviceReady) {                  // "Change": pick another port
+    await closeSerial();
+    port = null;
+    usbOtg = false;
+    $('nets').hidden = true;
+    $('wifi-result').innerHTML = '';
+  }
+  chooseDevice();
+};
+
+$('goto-wifi').onclick = () => go(2);
+
+const wifiStatus = async () => JSON.parse((await replRun("import lumen,json;w=lumen.wifi_status();w['host']=lumen.hostname();print(json.dumps(w))")).split('\n').pop());
 
 // Talk to Lumen OS's REPL over USB. Works right after installing, and for a
 // device that already runs Lumen (no install on this page).
@@ -513,11 +574,10 @@ const send = (s) => serialWriter.write(new TextEncoder().encode(s));
 const pyStr = (s) => JSON.stringify(s);   // JSON strings are valid Python string literals
 
 // Run one line at the REPL and return what it printed between markers.
-// Run one line at the REPL and return what it printed between markers.
 async function replRun(code, waitMs = 4000) {
-  const before = $('scan-status').innerHTML;
+  const el = $(stepEl), before = el.innerHTML;
   await waitPrompt();
-  if ($('scan-status').innerHTML !== before) $('scan-status').innerHTML = before;   // back to the caller's message
+  if (el.innerHTML !== before) el.innerHTML = before;   // back to the caller's message
   serialBuf = '';
   await send(`print('<<'+'L>>');${code};print('<<'+'E>>')\r`);
   for (let t = 0; t < waitMs; t += 100) {
@@ -546,13 +606,13 @@ function showScanning(note = 'This takes a few seconds.') {
 }
 
 $('wifi-scan').onclick = async () => {
+  if (!deviceReady) return;
   const btn = $('wifi-scan');
   btn.disabled = true;
   showScanning();
-  $('scan-status').textContent = 'Scanning…';
   try {
     await openSerial();
-    step('Scanning for networks…');
+    step('Scanning…');
     let list;
     try {
       list = JSON.parse(await replRun('import lumen,json;print(json.dumps(lumen.wifi_scan()))', 15000));
@@ -574,10 +634,12 @@ $('wifi-scan').onclick = async () => {
         $('ssid').value = ssid;
         $('pass').value = '';
         $('pass').placeholder = secure ? 'Wi-Fi password' : 'No password needed';
+        syncSave();
         (secure ? $('pass') : $('wifi-save')).focus();
       });
     }
-    $('scan-status').textContent = `${list.length} network(s)`;
+    $('scan-status').textContent = `${list.length} network${list.length === 1 ? '' : 's'}`;
+    btn.textContent = 'Scan Again';
   } catch (e) {
     $('scan-status').textContent = '';
     $('nets').hidden = true;
@@ -587,22 +649,28 @@ $('wifi-scan').onclick = async () => {
   }
 };
 
+// "Save and Connect" only once there is a network name to save.
+const syncSave = () => { $('wifi-save').disabled = !$('ssid').value.trim(); };
+$('ssid').addEventListener('input', syncSave);
+
 $('wifi-form').onsubmit = async (e) => {
   e.preventDefault();
-  const ssid = $('ssid').value, pass = $('pass').value;
+  const ssid = $('ssid').value.trim(), pass = $('pass').value;
+  if (!ssid || !deviceReady) return;
   $('wifi-save').disabled = true;
+  $('wifi-result').innerHTML = '';
   try {
     await openSerial();
     step(`Saving ${ssid}…`);
     await replRun(`import lumen;lumen.wifi_connect(${pyStr(ssid)},${pyStr(pass)})`);
     $('pass').value = '';
-    msg($('wifi-result'), `Saved. The device is joining <b>${esc(ssid)}</b>… checking in a few seconds.`, 'ok');
+    msg($('wifi-result'), `<span class="spin-sm"></span> Saved. The device is joining <b>${esc(ssid)}</b>…`, 'ok');
     await sleep(6000);
     await checkWifi();
   } catch (err) {
     msg($('wifi-result'), esc(err.message), 'err');
   } finally {
-    $('wifi-save').disabled = false;
+    syncSave();
     step('');
   }
 };
@@ -610,7 +678,7 @@ $('wifi-form').onsubmit = async (e) => {
 async function checkWifi() {
   await openSerial();
   step('Checking the connection…');
-  const ask = async () => JSON.parse((await replRun("import lumen,json;w=lumen.wifi_status();w['host']=lumen.hostname();print(json.dumps(w))")).split('\n').pop());
+  const ask = wifiStatus;
   let w = await ask();
   // Opening the USB port restarts many devices (their auto-reset circuit), and
   // right after a restart the device is still joining its network: keep asking
@@ -628,9 +696,15 @@ async function checkWifi() {
       <a href="http://${esc(w.ip)}/" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600">Open Lumen OS →</a>
       <span class="sub" style="margin-left:10px">or http://${esc(w.host)}.local/</span>`, 'ok');
     markDone(2);
+    setDevice('ready', w.host ? `${w.host}.local` : 'Lumen OS Device', `On Wi-Fi “${w.ssid}” at ${w.ip}.`);
     finish({ connected: true, ssid: w.ssid, ip: w.ip, host: w.host, clock: await setClock() });
   } else {
-    msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: the device could not join "${esc(w.ssid)}" within 30 seconds. Check the password and that the router is in range, then save the network again` : ' yet: choose a network above'}. Setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.`, 'warn');
+    msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: the device could not join “${esc(w.ssid)}” within 30 seconds. Check the password and that the router is in range, then save it again` : ' yet: choose a network above'}. Its setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.
+      <div style="margin-top:10px"><button type="button" class="small" id="wifi-recheck">Check Again</button></div>`, 'warn');
+    $('wifi-recheck').onclick = async (ev) => {
+      ev.target.disabled = true;
+      try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { step(''); }
+    };
   }
 }
 
@@ -655,12 +729,6 @@ $('wifi-skip').onclick = async () => {
     }
   } catch { /* not connected over USB: still show the instructions */ }
   finish({ connected: false, ap: ap || $('ap-name').textContent, clock });
-};
-
-$('wifi-check').onclick = async () => {
-  const b = $('wifi-check');
-  b.disabled = true;
-  try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { b.disabled = false; step(''); }
 };
 
 
