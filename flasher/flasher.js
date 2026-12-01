@@ -12,6 +12,208 @@ const logLine = (s) => log(s + '\n');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
+// ---------------------------------------------------------------- motion
+// Nothing on this page pops or jumps: what appears fades in, what goes fades
+// out, changed words fade over, and boxes whose content changes size ease to
+// their new height (so whatever sits below them glides instead of jumping).
+const EASE = 'cubic-bezier(.2,.9,.25,1)';
+const lessMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let resizedAt = -1e9;                 // window resizes re-wrap text: follow those at once
+addEventListener('resize', () => { resizedAt = performance.now(); });
+
+// Animate this element? Not with reduced motion, nor in a tab that isn't
+// showing (it is simply set there, ready before the tab slides in).
+function moving(el) {
+  if (lessMotion.matches || el.closest('.panel:not(.on)')) return false;
+  return el.parentElement?.checkVisibility?.() !== false;
+}
+
+// CSS cubic-bezier() as a function of time, for animations driven per frame.
+function bezier(x1, y1, x2, y2) {
+  const f = (t, a, b) => ((1 - 3 * b + 3 * a) * t + (3 * b - 6 * a)) * t * t + 3 * a * t;
+  return (x) => {
+    let lo = 0, hi = 1, t = x;
+    for (let i = 0; i < 22; i++) { t = (lo + hi) / 2; if (f(t, x1, x2) < x) lo = t; else hi = t; }
+    return f(t, y1, y2);
+  };
+}
+const easeOut = bezier(.2, .9, .25, 1);
+
+// Things that start together follow one another, a beat apart.
+function stagger(els, delay = 0, gap = 55) {
+  els.forEach((e, i) => e.animate(
+    [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }],
+    { duration: 360, delay: delay + i * gap, easing: EASE, fill: 'backwards' }));
+}
+
+// Slots (class "slot"): the content goes in an inner box; the slot itself
+// eases from the old height to the new one whenever the content's size changes.
+const slots = new WeakMap();          // slot -> { h, vis, anim }
+const slotWatch = new ResizeObserver((entries) => {
+  for (const { target: inner } of entries) {
+    const box = inner.parentElement, st = slots.get(box);
+    if (!st) continue;
+    const h = inner.getBoundingClientRect().height, vis = box.checkVisibility();
+    const running = st.anim?.playState === 'running';
+    const from = running ? box.getBoundingClientRect().height : st.h;
+    // A framed box inside that eases its own height (see easeHeight) is
+    // followed frame by frame, not eased a second time.
+    const followed = [...easing].some((e) => inner.contains(e));
+    const go = vis && st.vis && !followed && Math.abs(from - h) > 0.5 && moving(box) && performance.now() - resizedAt > 250;
+    st.h = h; st.vis = vis;
+    st.anim?.cancel(); st.anim = null;
+    if (!go) { box.classList.remove('sliding'); continue; }
+    box.classList.add('sliding');
+    const a = box.animate([{ height: `${from}px` }, { height: `${h}px` }],
+      { duration: Math.min(460, 240 + Math.abs(h - from) * 0.7), easing: EASE });
+    st.anim = a;
+    a.onfinish = () => { if (st.anim === a) { st.anim = null; box.classList.remove('sliding'); } };
+  }
+});
+for (const box of document.querySelectorAll('.slot')) {
+  const inner = document.createElement('div');
+  inner.className = 'slot-in';
+  inner.append(...box.childNodes);
+  box.append(inner);
+  slots.set(box, { h: inner.getBoundingClientRect().height, vis: box.checkVisibility(), anim: null });
+  slotWatch.observe(inner);
+}
+// Take the slots under root as they are now, without easing (a tab about to
+// slide in was set up while hidden: it arrives finished).
+function settle(root) {
+  for (const box of root.querySelectorAll('.slot')) {
+    const st = slots.get(box);
+    if (!st) continue;
+    st.anim?.cancel(); st.anim = null;
+    box.classList.remove('sliding');
+    st.h = box.firstElementChild.getBoundingClientRect().height;
+  }
+}
+
+// A box with a frame (border, background) whose content just changed: it
+// eases from its old height to its new one, frame and all.
+const easing = new Set(), heights = new WeakMap();
+function easeHeight(el, from, to) {
+  if (Math.abs(to - from) < 0.5) return;
+  const ms = Math.min(460, 240 + Math.abs(to - from) * 0.7);
+  const a = el.animate([{ height: `${from}px` }, { height: `${to}px` }], { duration: ms, easing: EASE });
+  heights.set(el, a);
+  easing.add(el);
+  const end = () => { if (heights.get(el) === a) { heights.delete(el); easing.delete(el); } };
+  a.onfinish = end;
+  setTimeout(end, ms + 100);
+}
+
+// Show or hide an element with a fade. kids: its children rise in one by one.
+const fades = new WeakMap();
+function reveal(el, show = true, { kids = false, delay = 0 } = {}) {
+  const f = fades.get(el);
+  if (show) {
+    if (!el.hidden && !f) return;
+    const from = f ? +getComputedStyle(el).opacity : 0;
+    f?.cancel(); fades.delete(el);
+    el.hidden = false;
+    if (!moving(el)) return;
+    if (kids && !f) stagger([...el.children], delay);
+    else el.animate([{ opacity: from, transform: 'translateY(-4px)' }, { opacity: 1, transform: 'none' }],
+      { duration: 320, delay, easing: EASE, fill: 'backwards' });
+  } else {
+    if (el.hidden || f) return;
+    if (!moving(el)) { el.hidden = true; return; }
+    const a = el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 170, easing: 'ease-in', fill: 'forwards' });
+    fades.set(el, a);
+    const end = () => { if (fades.get(el) !== a) return; fades.delete(el); el.hidden = true; a.cancel(); };
+    a.onfinish = end;
+    setTimeout(end, 260);             // background tabs hold animation events back
+  }
+}
+
+// Same tags and classes, only other words? (A countdown or a percentage.)
+const sameKids = (a, b) => a.childNodes.length === b.childNodes.length
+  && [...a.childNodes].every((c, i) => sameShape(c, b.childNodes[i]));
+function sameShape(a, b) {
+  if (a.nodeType !== b.nodeType) return false;
+  if (a.nodeType !== 1) return true;
+  return a.tagName === b.tagName && a.className === b.className && sameKids(a, b);
+}
+// Copy b's words (and attributes) into a, keeping a's elements.
+function patch(a, b) {
+  a.childNodes.forEach((c, i) => {
+    const d = b.childNodes[i];
+    if (c.nodeType === 3) { if (c.data !== d.data) c.data = d.data; return; }
+    if (c.nodeType !== 1) return;
+    for (const at of d.attributes) if (c.getAttribute(at.name) !== at.value) c.setAttribute(at.name, at.value);
+    patch(c, d);
+  });
+}
+
+// Change an element's text (or html): the old words fade out, the new ones
+// fade in. instant: just update them (a ticking countdown); spinners in it
+// keep turning. kids: fade the children, not the element, which keeps its
+// frame and eases to its new height. Calls during a fade are merged: the
+// newest content wins.
+const swaps = new WeakMap();          // el -> the content it is fading to
+function swap(el, content, { html = false, instant = false, kids = false } = {}) {
+  const put = () => { if (html) el.innerHTML = content; else el.textContent = content; };
+  const p = swaps.get(el);
+  if (p) { p.put = put; p.value = content; return; }
+  if ((html ? el.innerHTML : el.textContent) === content) return;
+  const parts = () => (kids ? [...el.children] : [el]).filter((e) => !e.classList.contains('fresh'));
+  const empty = !el.textContent.trim() && !el.querySelector('*');
+  if (instant || empty || !moving(el)) {
+    if (instant && html) {
+      const t = document.createElement('template');
+      t.innerHTML = content;
+      if (sameKids(el, t.content)) { patch(el, t.content); return; }
+    }
+    put();
+    if (!instant && content && moving(el)) stagger(parts(), 0, 40);
+    return;
+  }
+  const q = { put, value: content };
+  swaps.set(el, q);
+  const outs = parts().map((e) => e.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 130, easing: 'ease-in', fill: 'forwards' }));
+  let over = false;
+  const done = () => {
+    if (over) return;
+    over = true;
+    swaps.delete(el);
+    const h0 = el.getBoundingClientRect().height;
+    heights.get(el)?.cancel();
+    q.put();
+    outs.forEach((a) => a.cancel());
+    if (kids && !el.hidden && moving(el)) easeHeight(el, h0, el.getBoundingClientRect().height);
+    if (q.value && moving(el)) stagger(parts(), 0, 40);
+  };
+  if (!outs.length) { done(); return; }
+  outs[0].onfinish = done;
+  setTimeout(done, 220);              // background tabs hold animation events back
+}
+// What an element shows, or is about to (its content may still be fading in).
+const htmlOf = (el) => swaps.get(el)?.value ?? el.innerHTML;
+
+// A button's new label: its width eases to fit and the words fade in.
+const labels = new WeakMap();         // button -> its width animation
+function relabel(btn, text) {
+  if (btn.textContent === text) return;
+  if (!moving(btn)) { btn.textContent = text; return; }
+  const w0 = btn.getBoundingClientRect().width;
+  labels.get(btn)?.cancel();
+  const s = document.createElement('span');
+  s.textContent = text;
+  btn.replaceChildren(s);
+  const w1 = btn.getBoundingClientRect().width;
+  s.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 280, easing: EASE });
+  if (Math.abs(w1 - w0) < 1) { labels.delete(btn); btn.style.whiteSpace = btn.style.overflow = ''; return; }
+  btn.style.whiteSpace = 'nowrap';
+  btn.style.overflow = 'clip';
+  const a = btn.animate([{ width: `${w0}px` }, { width: `${w1}px` }], { duration: 320, easing: EASE });
+  labels.set(btn, a);
+  const end = () => { if (labels.get(btn) === a) { labels.delete(btn); btn.style.whiteSpace = btn.style.overflow = ''; } };
+  a.onfinish = end;
+  setTimeout(end, 420);
+}
+
 // Flash speeds, fastest first. After a failed attempt we step down one.
 const SPEEDS = [921600, 460800, 230400, 115200];
 const MAX_ATTEMPTS = 4;
@@ -21,51 +223,69 @@ let baud = 460800;
 let serialReader = null, serialWriter = null, serialBuf = '';
 
 if (!('serial' in navigator)) {
-  $('unsupported').hidden = false;
+  reveal($('unsupported'));
   $('connect').disabled = true;
 }
 
 const terminal = { clean() {}, writeLine: logLine, write: log };
 
 // ---------------------------------------------------------------- tabs
-// One card, four panels on a sliding track. The card's height follows the
-// visible panel so nothing jumps.
+// One card, four panels on a sliding track (the viewport clips, so focusing
+// something in another panel can't scroll it sideways).
 const tabs = [...document.querySelectorAll('.tab')];
 const panels = [...document.querySelectorAll('.panel')];
 const track = document.querySelector('.track');
 const viewport = document.querySelector('.viewport');
 const ink = document.querySelector('.ink');
 let current = 0;
-// The card has its natural height (so content that grows - chip details, the
-// progress bar, an opening hint - is never cut off). Only while sliding to
-// another tab is the height pinned and animated from one panel to the other.
-let slideTimer = null;
+// At rest the card has its natural height (content easing open inside it is
+// followed as it goes). While sliding to another tab, the height goes from
+// where it was to the new panel's height measured every frame, so a panel
+// still settling as it arrives is followed too, and it ends exactly there.
+const SLIDE_MS = 500;
+let slide = null;
 function go(n) {
   const from = viewport.getBoundingClientRect().height;
   const prev = panels[current];
   if (prev && current !== n) prev.classList.add('leaving');
   current = n;
+  if (!panels[n].classList.contains('on')) settle(panels[n]);
   tabs.forEach((t, i) => { t.classList.toggle('on', i === n); t.setAttribute('aria-selected', i === n); if (i === n) t.disabled = false; });
   panels.forEach((p, i) => { p.classList.toggle('on', i === n); p.inert = i !== n; });
   track.style.transform = `translateX(-${n * 25}%)`;
   ink.style.transform = `translateX(${n * 100}%)`;
-  const to = panels[n].offsetHeight;
-  clearTimeout(slideTimer);
-  viewport.style.height = from + 'px';
-  void viewport.offsetHeight;
-  viewport.style.height = to + 'px';
-  slideTimer = setTimeout(() => {
-    viewport.style.height = 'auto';
+  if (slide) { cancelAnimationFrame(slide.raf); clearTimeout(slide.timer); }
+  const end = () => {
+    if (slide) { cancelAnimationFrame(slide.raf); clearTimeout(slide.timer); }
+    slide = null;
+    viewport.style.height = '';
     panels.forEach((p) => p.classList.remove('leaving'));
-  }, 520);
+  };
+  if (lessMotion.matches) end();
+  else {
+    const t0 = performance.now();
+    viewport.style.height = `${from}px`;
+    const frame = (now) => {
+      slide.seen = performance.now();
+      const k = (now - t0) / SLIDE_MS;
+      if (k >= 1) { end(); return; }
+      const to = panels[n].getBoundingClientRect().height;
+      viewport.style.height = `${from + (to - from) * easeOut(k)}px`;
+      slide.raf = requestAnimationFrame(frame);
+    };
+    // In a background tab frames stop: the timer then finishes the slide.
+    const check = () => {
+      if (!slide) return;
+      if (performance.now() - slide.seen > 400) end();
+      else slide.timer = setTimeout(check, 150);
+    };
+    slide = { raf: requestAnimationFrame(frame), timer: setTimeout(check, SLIDE_MS + 150), seen: t0 };
+  }
   if (n === 2) wifiTabShown();
 }
 const enable = (n) => { tabs[n].disabled = false; };
 const markDone = (n) => tabs[n].classList.add('done');
 tabs.forEach((t, i) => t.onclick = () => go(i));
-// The track slides by transform; focusing something in another panel would
-// scroll the clipped viewport sideways instead, so keep it at the start.
-viewport.addEventListener('scroll', () => { if (viewport.scrollLeft) viewport.scrollLeft = 0; });
 go(0);
 
 function finish({ connected, ssid, ip, host, ap, clock }) {
@@ -120,7 +340,8 @@ function fmtLeft(sec) {
   return `about ${m} min${r ? ` ${r} s` : ''} left`;
 }
 
-function msg(el, html, cls) { el.innerHTML = `<div class="msg ${cls}">${html}</div>`; }
+function msg(el, html, cls, instant = false) { swap(el, `<div class="msg ${cls}">${html}</div>`, { html: true, instant }); }
+const connStatus = (s) => swap($('conn-status'), s);
 const SAFE_BAUD = 115200;
 const slower = (b) => SPEEDS.find((s) => s < b) || SAFE_BAUD;
 
@@ -185,13 +406,14 @@ function showInstallOptions(found) {
   hasLumen = found;
   const keep = document.querySelector('input[name=mode][value=keep]');
   const erase = document.querySelector('input[name=mode][value=erase]');
-  $('opt-keep').hidden = found === false;
+  reveal($('opt-keep'), found !== false);
+  const small = $('opt-erase').querySelector('small');
   if (found === false) {
     erase.checked = true;
-    $('opt-erase').querySelector('small').textContent = 'Erases the device and installs Lumen OS.';
+    swap(small, 'Erases the device and installs Lumen OS.');
   } else {
     keep.checked = true;
-    $('opt-erase').querySelector('small').textContent = 'Erases everything first, including the files and settings on it.';
+    swap(small, 'Erases everything first, including the files and settings on it.');
   }
   const note = found ? 'Lumen OS is already on this device: Update keeps its files and settings.' : '';
   return note;
@@ -211,7 +433,7 @@ async function connectByHand() {
       ok: 'Connect', cancel: 'Cancel',
     });
     if (!go) throw new Error('Cancelled: the device was not put in flashing mode');
-    $('conn-status').textContent = 'Connecting…';
+    connStatus('Connecting…');
     resetMode = 'no_reset';
     try {
       await openLoader(SAFE_BAUD);
@@ -228,12 +450,12 @@ async function connectByHand() {
 // ---------------------------------------------------------------- connect
 $('connect').onclick = async () => {
   $('connect').disabled = true;
-  $('conn-status').textContent = 'Choose the port…';
+  connStatus('Choose the port…');
   try {
     manifest ||= await loadManifest();
     await closeSerial();
     if (!port) port = await navigator.serial.requestPort();
-    $('conn-status').textContent = 'Talking to the bootloader…';
+    connStatus('Talking to the bootloader…');
     resetMode = 'default_reset';
     let speed = 460800;                   // steps down automatically if the link is unreliable
     if (manualPorts.has(port)) {
@@ -252,7 +474,7 @@ $('connect').onclick = async () => {
           }
           speed = slower(speed);
           logLine(`Connect attempt ${attempt} failed (${e.message || e}); retrying at ${speed} baud…`);
-          $('conn-status').textContent = `Retrying (${attempt + 1}/3)…`;
+          connStatus(`Retrying (${attempt + 1}/3)…`);
           await sleep(600);
         }
       }
@@ -265,45 +487,52 @@ $('connect').onclick = async () => {
     // Classic ESP32 boards (CP210x / CH340 USB chips) often fail part-way at
     // faster speeds and need several tries: write them at the safe speed.
     if (family === 'ESP32' && baud > SAFE_BAUD) {
-      $('conn-status').textContent = 'Switching to the safe speed for ESP32…';
+      connStatus('Switching to the safe speed for ESP32…');
       logLine(`ESP32: using the safe speed (${SAFE_BAUD} baud).`);
       await openLoader(SAFE_BAUD);
     }
+    // Connected: the status, then the device's details one by one, then
+    // Disconnect and the tick on the tab, a beat apart.
     const info = $('chip-info');
-    info.innerHTML = `<dt>Chip</dt><dd>${esc(chipName)}</dd><dt>Flash</dt><dd>${esc(flashSize)}</dd><dt>MAC</dt><dd>${esc(mac)}</dd><dt>Speed</dt><dd>${baud} baud</dd>`;
-    info.hidden = false;
-    $('conn-status').textContent = 'Connected';
-    $('disconnect').hidden = false;
-    markDone(0);
+    info.innerHTML = [['Chip', chipName], ['Flash', flashSize], ['MAC', mac], ['Speed', `${baud} baud`]]
+      .map(([k, v]) => `<div><dt>${k}</dt><dd>${esc(v)}</dd></div>`).join('');
+    connStatus('Connected');
+    reveal(info, true, { kids: true, delay: 120 });
+    reveal($('disconnect'), true, { delay: 260 });
+    setTimeout(() => markDone(0), 380);
+    const shownAt = performance.now();
     showConnectedDevice(mac);           // refined below once we know whether Lumen OS is on it
-    enable(1);
-    go(1);
+
+    // Set up the Install tab before it slides in, so it arrives finished.
+    const desc = (html) => {
+      if (html) { swap($('fw-desc'), html, { html: true }); reveal($('fw-desc')); } else reveal($('fw-desc'), false);
+    };
+    const mb = parseInt(flashSize, 10);
     if (!build) {
       $('install').disabled = true;
-      $('fw-desc').hidden = false;
-      $('fw-desc').innerHTML = `<span class="msg err" style="display:block">No Lumen OS build for ${esc(family)} in dist/. Available: ${esc(manifest.builds.map((b) => b.chip).join(', ') || 'none')}.</span>`;
-      return;
-    }
-    // The partition table needs a minimum flash size (4 MB ESP32, 8 MB S3).
-    const mb = parseInt(flashSize, 10);
-    if (build.min_flash_mb && mb && mb < build.min_flash_mb) {
+      desc(`<span class="msg err" style="display:block">No Lumen OS build for ${esc(family)} in dist/. Available: ${esc(manifest.builds.map((b) => b.chip).join(', ') || 'none')}.</span>`);
+    } else if (build.min_flash_mb && mb && mb < build.min_flash_mb) {
+      // The partition table needs a minimum flash size (4 MB ESP32, 8 MB S3).
       $('install').disabled = true;
-      $('fw-desc').hidden = false;
-      $('fw-desc').innerHTML = `<span class="msg err" style="display:block">This device has ${esc(flashSize)} of flash, but Lumen OS for the ${esc(family)} needs at least ${build.min_flash_mb} MB. It would install but not work properly, so installing is turned off. Look for a device with ${build.min_flash_mb} MB or more (often printed on the module, e.g. "N${build.min_flash_mb}" or "N16").</span>`;
-      $('fw-size').textContent = '';
-      return;
+      desc(`<span class="msg err" style="display:block">This device has ${esc(flashSize)} of flash, but Lumen OS for the ${esc(family)} needs at least ${build.min_flash_mb} MB. It would install but not work properly, so installing is turned off. Look for a device with ${build.min_flash_mb} MB or more (often printed on the module, e.g. "N${build.min_flash_mb}" or "N16").</span>`);
+      swap($('fw-size'), '');
+    } else {
+      $('install').disabled = false;
+      probing = true;                   // reading its flash: the Wi-Fi step waits for this
+      const found = await findLumen(build).finally(() => { probing = false; });
+      const note = showInstallOptions(found);
+      showConnectedDevice(mac);
+      if (current === 2) wifiTabShown();  // the Wi-Fi step was opened while we were reading
+      desc(esc([note, family === 'ESP32-C3' ? 'ESP32-C3 has a single core: MicroPython shares it with the OS at a lower priority.' : ''].filter(Boolean).join(' ')));
+      swap($('fw-size'), `${(build.size / 1048576).toFixed(2)} MB`);
     }
-    $('install').disabled = false;
-    probing = true;                     // reading its flash: the Wi-Fi step waits for this
-    const found = await findLumen(build).finally(() => { probing = false; });
-    const note = showInstallOptions(found);
-    showConnectedDevice(mac);
-    if (current === 2) wifiTabShown();  // the Wi-Fi step was opened while we were reading
-    $('fw-desc').textContent = [note, family === 'ESP32-C3' ? 'ESP32-C3 has a single core: MicroPython shares it with the OS at a lower priority.' : ''].filter(Boolean).join(' ');
-    $('fw-desc').hidden = !$('fw-desc').textContent;
-    $('fw-size').textContent = `${(build.size / 1048576).toFixed(2)} MB`;
+    enable(1);
+    // Let the details finish rising in, then slide on to Install (unless
+    // the Wi-Fi step was opened meanwhile).
+    await sleep(Math.max(0, 750 - (performance.now() - shownAt)));
+    if (current === 0) go(1);
   } catch (e) {
-    $('conn-status').textContent = '';
+    connStatus('');
     logLine('Error: ' + (e.message || e));
     if (!$('log-box').open) toggleDetails($('log-box'), true);
     if (!/^Cancelled/.test(e.message || '')) {
@@ -316,8 +545,15 @@ $('connect').onclick = async () => {
 };
 
 $('disconnect').onclick = async () => {
+  $('disconnect').disabled = true;
   await closeSerial();
   await closeLoader();
+  // Fade the page out; it fades back in as it reloads.
+  if (!lessMotion.matches) {
+    const a = document.querySelector('main').animate([{ opacity: 1 }, { opacity: 0, transform: 'translateY(6px)' }],
+      { duration: 260, easing: 'ease-in', fill: 'forwards' });
+    await Promise.race([a.finished, sleep(400)]);
+  }
   location.reload();
 };
 
@@ -333,11 +569,23 @@ $('install').onclick = async () => {
   // Nothing of Lumen's to lose on a device without it: no warning there.
   if (erase && hasLumen !== false && !(await dialog({ title: 'Erase everything?', text: 'A clean install erases the whole device first, including all of its files and settings. This cannot be undone.', ok: 'Erase and Install', cancel: 'Cancel', danger: true }))) return;
   $('install').disabled = true;
-  $('progress').hidden = false;
   const text = $('progress-text');
   const bar = $('bar');
+  // Progress words: a new step fades in; ticks within a step just update,
+  // and never make the text shorter (on a phone it would otherwise keep
+  // wrapping onto a second line and back as the time left changes).
+  let phase = null;
+  const say = (s, step = s, html = false) => {
+    const tick = step === phase;
+    if (!tick) text.style.minHeight = '';
+    swap(text, s, { html, instant: tick });
+    if (tick) text.style.minHeight = `${text.getBoundingClientRect().height}px`;
+    phase = step;
+  };
+  say('Downloading firmware…');
+  bar.style.width = '0%';
+  reveal($('progress'));
   try {
-    text.textContent = 'Downloading firmware…';
     const get = async (file) => {
       const r = await fetch('../dist/' + file, { cache: 'no-store' });
       if (!r.ok) throw new Error('Could not load ' + file);
@@ -361,7 +609,7 @@ $('install').onclick = async () => {
     // and the chip spends some time writing flash between blocks.
     const guessWrite = () => (data.length * 0.6) / (baud / 10) + 4;
     const eraseGuess = 25;
-    text.textContent = `Preparing… ${fmtLeft(guessWrite() + (erase ? eraseGuess : 0))}`;
+    say(`Preparing… ${fmtLeft(guessWrite() + (erase ? eraseGuess : 0))}`);
 
     for (let attempt = 1; ; attempt++) {
       try {
@@ -375,13 +623,15 @@ $('install').onclick = async () => {
           const tick = setInterval(() => {
             const el = (performance.now() - t0) / 1000;
             const left = Math.max(eraseGuess - el, 3) + guessWrite();
-            text.textContent = `Erasing the device… ${fmtLeft(left)}`;
+            say(`Erasing the device… ${fmtLeft(left)}`, 'erase');
             bar.style.width = Math.min(15, (el / eraseGuess) * 15) + '%';
           }, 500);
           try { await loader.eraseFlash(); } finally { clearInterval(tick); }
           erased = true;
         }
-        bar.style.width = '0%';
+        // The erase filled the first 15 % of the bar: writing carries on from there.
+        const base = erased ? 15 : 0;
+        bar.style.width = base + '%';
         const w0 = performance.now();
         let shown = null;
         await loader.writeFlash({
@@ -392,13 +642,13 @@ $('install').onclick = async () => {
           reportProgress: (i, written, total) => {
             const frac = (before[i] + (written / total) * files[i].data.length) / data.length;
             const pct = Math.round(frac * 100);
-            bar.style.width = pct + '%';
+            bar.style.width = base + frac * (100 - base) + '%';
             const el = (performance.now() - w0) / 1000;
             // Measured rate once a little has been written, smoothed so the
             // estimate doesn't jump around; plus a few seconds to verify.
             const est = frac > 0.04 ? (el / frac) * (1 - frac) + 2 : guessWrite();
             shown = shown == null ? est : shown + (est - shown) * 0.25;
-            text.textContent = `Writing Lumen OS… ${pct}% · ${fmtLeft(shown)}` + (attempt > 1 ? ` (attempt ${attempt}, ${baud} baud)` : '');
+            say(`Writing Lumen OS… ${pct}% · ${fmtLeft(shown)}` + (attempt > 1 ? ` (attempt ${attempt}, ${baud} baud)` : ''), `write${attempt}`);
           },
         });
         break;
@@ -407,36 +657,37 @@ $('install').onclick = async () => {
         if (attempt >= MAX_ATTEMPTS) throw e;
         // Most failures are line noise: reconnect more slowly and try again.
         const next = slower(baud);
-        text.textContent = `Connection hiccup, reconnecting at ${next} baud…`;
+        say(`Connection hiccup, reconnecting at ${next} baud…`);
         await closeLoader();
         await sleep(800);
         await openLoader(next);
       }
     }
 
-    text.textContent = 'Restarting the device…';
+    say('Restarting the device…');
     await loader.after('hard_reset', usbOtg);
     await closeLoader();
-    markDone(1);
-      text.innerHTML = '<b>Installed and verified.</b> Lumen OS is starting.';
-    // Move the user on to Wi-Fi setup.
-    await sleep(900);
-    go(2);
+    say('<b>Installed and verified.</b> Lumen OS is starting.', 'done', true);
+    setTimeout(() => markDone(1), 150);
+    // Move the user on to Wi-Fi setup, set up before it slides in.
+    await sleep(1100);
     if (usbOtg) {
       // Native USB: it comes back as a new port, which only the user can pick.
       setDevice('idle', 'Choose the Device Again', 'It restarted and came back as a new USB port. Choose it to continue.');
+      go(2);
       $('dev-choose').focus();
     } else {
       // Same port as before: give Lumen OS a moment to boot, then connect and
       // scan by themselves. The list shows right away that a scan is coming.
       setDevice('busy', 'Your Device', 'Lumen OS is starting up…');
       showScanning('Your device is starting up; the scan begins automatically.');
+      go(2);
       setTimeout(() => chooseDevice({ afterInstall: true }), 3500);
     }
   } catch (e) {
     logLine('Error: ' + (e.message || e));
     if (!$('log-box').open) toggleDetails($('log-box'), true);
-    text.innerHTML = `<span style="color:var(--danger)">Install failed: ${esc(e.message || e)}. Try another USB cable or port, then click Install again.</span>`;
+    say(`<span style="color:var(--danger)">Install failed: ${esc(e.message || e)}. Try another USB cable or port, then click Install again.</span>`, 'failed', true);
     await closeLoader();
   } finally {
     $('install').disabled = false;
@@ -449,22 +700,26 @@ const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => se
 // Progress for the Wi-Fi tab ("Opening the port…"): shown under the device
 // while choosing it, next to the scan button otherwise.
 let stepEl = 'scan-status';
-function step(text) { $(stepEl).innerHTML = text ? `<span class="spin-sm"></span>${esc(text)}` : ''; }
+function step(text) { swap($(stepEl), text ? `<span class="spin-sm"></span>${esc(text)}` : '', { html: true }); }
 
 // ---- 1. Device: the USB port of a device running Lumen OS
 let deviceReady = false, deviceBusy = false;
 let devAction = 'choose';            // what the device card's button does: choose | install
+let devShown = {};                   // the state and title on the card
 function setDevice(state, title, sub, subIsHtml = false) {
+  // Still busy with the same title: a countdown ticking, no fade.
+  const tick = state === 'busy' && state === devShown.state && title === devShown.title;
+  devShown = { state, title };
   const box = $('dev');
   box.classList.toggle('ready', state === 'ready');
-  $('dev-title').textContent = title;
+  swap($('dev-title'), title);
   const s = $('dev-sub');
-  s.className = state === 'error' ? 'err' : '';
+  s.classList.toggle('err', state === 'error');
   const body = subIsHtml ? sub : esc(sub);
-  s.innerHTML = state === 'busy' ? `<span class="spin-sm"></span>${body}` : body;
+  swap(s, state === 'busy' ? `<span class="spin-sm"></span>${body}` : body, { html: true, instant: tick });
   const b = $('dev-choose');
   b.disabled = state === 'busy';
-  b.textContent = state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device';
+  relabel(b, state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device');
   b.classList.toggle('primary', state !== 'ready');
   devAction = 'choose';
   deviceBusy = state === 'busy';
@@ -479,7 +734,7 @@ function showConnectedDevice(mac) {
   const title = chipName.replace(/\s*\(.*$/, '') + (mac && mac !== '?' ? ` · ${mac}` : '');
   if (hasLumen === false) {
     setDevice('idle', title, 'Connected over USB, but Lumen OS isn’t installed on it yet. Install it first, then set up Wi-Fi here.');
-    $('dev-choose').textContent = 'Go to Install';
+    relabel($('dev-choose'), 'Go to Install');
     devAction = 'install';
   } else {
     setDevice('idle', title, 'Connected over USB. Its Wi-Fi settings load when you open this step.');
@@ -511,7 +766,7 @@ async function waitJoin(w, show, limit = 30000) {
 
 // On Wi-Fi: say so, with its address. advance: go on to the Done step.
 async function wifiJoined(w, advance) {
-  $('ap-name').textContent = w.ap_ssid || 'Lumen-XXXX';
+  swap($('ap-name'), w.ap_ssid || 'Lumen-XXXX');
   setDevice('ready', devTitle(w), `On Wi-Fi “${esc(w.ssid)}” at ${ipLink(w)}`, true);
   msg($('wifi-result'), `<b>Connected!</b> The device is on <b>${esc(w.ssid)}</b> at ${ipLink(w)}<br><br>
     <a href="http://${esc(w.ip)}/" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600">Open Lumen OS →</a>
@@ -530,7 +785,7 @@ async function chooseDevice({ afterInstall = false } = {}) {
     await openSerial();
     step('Waiting for Lumen OS…');
     let w = await wifiStatus();
-    $('ap-name').textContent = w.ap_ssid || 'Lumen-XXXX';
+    swap($('ap-name'), w.ap_ssid || 'Lumen-XXXX');
     w = await waitJoin(w, (left) => setDevice('busy', devTitle(w), `Joining “${w.ssid}”… (up to ${left} s)`));
     stepEl = 'scan-status';
     if (w.connected) {
@@ -543,7 +798,7 @@ async function chooseDevice({ afterInstall = false } = {}) {
     $('wifi-scan').click();
   } catch (e) {
     stepEl = 'scan-status';
-    $('nets').hidden = true;
+    reveal($('nets'), false);
     await closeSerial();
     port = null;                      // so "Try Again" asks for the port
     setDevice('error', 'Could Not Reach the Device', e.message || String(e));
@@ -556,8 +811,8 @@ $('dev-choose').onclick = async () => {
     await closeSerial();
     port = null;
     usbOtg = false;
-    $('nets').hidden = true;
-    $('wifi-result').innerHTML = '';
+    reveal($('nets'), false);
+    swap($('wifi-result'), '', { html: true });
   }
   chooseDevice();
 };
@@ -645,9 +900,9 @@ const pyStr = (s) => JSON.stringify(s);   // JSON strings are valid Python strin
 
 // Run one line at the REPL and return what it printed between markers.
 async function replRun(code, waitMs = 4000) {
-  const el = $(stepEl), before = el.innerHTML;
+  const el = $(stepEl), before = htmlOf(el);
   await waitPrompt();
-  if (el.innerHTML !== before) el.innerHTML = before;   // back to the caller's message
+  if (htmlOf(el) !== before) swap(el, before, { html: true });   // back to the caller's message
   serialBuf = '';
   await send(`print('<<'+'L>>');${code};print('<<'+'E>>')\r`);
   for (let t = 0; t < waitMs; t += 100) {
@@ -669,11 +924,26 @@ function bars(rssi) {
 // shimmering placeholder rows where the networks will appear.
 function showScanning(note = 'This takes a few seconds.') {
   const box = $('nets');
-  box.hidden = false;
+  reveal(box);
   const ghost = (w) => `<div class="ghost" aria-hidden="true"><i></i><i style="width:${w}%"></i></div>`;
-  box.innerHTML = `<div class="nets-looking" role="status"><span class="spin-sm"></span><div>Looking for Wi-Fi networks near your device…<small>${esc(note)}</small></div></div>`
-    + ghost(46) + ghost(62) + ghost(38) + ghost(54);
+  swap(box, `<div class="nets-looking" role="status"><span class="spin-sm"></span><div>Looking for Wi-Fi networks near your device…<small>${esc(note)}</small></div></div>`
+    + ghost(46) + ghost(62) + ghost(38) + ghost(54), { html: true, kids: true });
 }
+
+// The networks found; the rows are buttons (one listener for all of them,
+// as the rows arrive after the placeholders have faded out).
+let netList = [];
+$('nets').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-i]');
+  if (!b) return;
+  const [ssid, , , secure] = netList[b.dataset.i];
+  $('nets').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
+  $('ssid').value = ssid;
+  $('pass').value = '';
+  $('pass').placeholder = secure ? 'Wi-Fi password' : 'No password needed';
+  syncSave();
+  (secure ? $('pass') : $('wifi-save')).focus();
+});
 
 $('wifi-scan').onclick = async () => {
   if (!deviceReady) return;
@@ -691,28 +961,19 @@ $('wifi-scan').onclick = async () => {
       // Older firmware: fall back to MicroPython's network module.
       list = JSON.parse(await replRun("import network,json;print(json.dumps([[s[0].decode(),s[3],s[2],s[4]>0] for s in network.WLAN(network.STA_IF).scan()]))", 15000));
     }
+    netList = list;
     const box = $('nets');
-    box.hidden = false;
-    if (!list.length) {
-      box.innerHTML = '<div class="msg warn" style="margin:0">No networks found. Move the device closer to the router and scan again.</div>';
-    } else {
-      box.innerHTML = list.map(([ssid, rssi, ch, secure], i) =>
-        `<button type="button" class="fresh" style="animation-delay:${Math.min(i, 8) * 40}ms" data-i="${i}">${bars(rssi)}<span class="ssid">${esc(ssid)}</span><span class="sub">${secure ? '🔒' : 'open'} · ch ${ch}</span></button>`).join('');
-      box.querySelectorAll('button').forEach((b) => b.onclick = () => {
-        const [ssid, , , secure] = list[b.dataset.i];
-        box.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
-        $('ssid').value = ssid;
-        $('pass').value = '';
-        $('pass').placeholder = secure ? 'Wi-Fi password' : 'No password needed';
-        syncSave();
-        (secure ? $('pass') : $('wifi-save')).focus();
-      });
-    }
-    $('scan-status').textContent = `${list.length} network${list.length === 1 ? '' : 's'}`;
-    btn.textContent = 'Scan Again';
+    reveal(box);
+    swap(box, list.length
+      ? list.map(([ssid, rssi, ch, secure], i) =>
+        `<button type="button" class="fresh" style="animation-delay:${Math.min(i, 8) * 40}ms" data-i="${i}">${bars(rssi)}<span class="ssid">${esc(ssid)}</span><span class="sub">${secure ? '🔒' : 'open'} · ch ${ch}</span></button>`).join('')
+      : '<div class="msg warn" style="margin:0">No networks found. Move the device closer to the router and scan again.</div>',
+    { html: true, kids: true });
+    swap($('scan-status'), `${list.length} network${list.length === 1 ? '' : 's'}`);
+    relabel(btn, 'Scan Again');
   } catch (e) {
-    $('scan-status').textContent = '';
-    $('nets').hidden = true;
+    swap($('scan-status'), '');
+    reveal($('nets'), false);
     msg($('wifi-result'), esc(e.message), 'err');
   } finally {
     btn.disabled = false;
@@ -728,7 +989,7 @@ $('wifi-form').onsubmit = async (e) => {
   const ssid = $('ssid').value.trim(), pass = $('pass').value;
   if (!ssid || !deviceReady) return;
   $('wifi-save').disabled = true;
-  $('wifi-result').innerHTML = '';
+  swap($('wifi-result'), '', { html: true });
   try {
     await openSerial();
     step(`Saving ${ssid}…`);
@@ -750,19 +1011,26 @@ async function checkWifi() {
   step('Checking the connection…');
   const ask = wifiStatus;
   let w = await ask();
-  w = await waitJoin(w, (left) => msg($('wifi-result'), `<span class="spin-sm"></span> Waiting for the device to join <b>${esc(w.ssid)}</b>… (up to ${left} s)`, 'ok'));
-  $('ap-name').textContent = w.ap_ssid;
+  let ticking = false;                // the countdown fades in once, then just counts
+  w = await waitJoin(w, (left) => {
+    msg($('wifi-result'), `<span class="spin-sm"></span> Waiting for the device to join <b>${esc(w.ssid)}</b>… (up to ${left} s)`, 'ok', ticking);
+    ticking = true;
+  });
+  swap($('ap-name'), w.ap_ssid);
   if (w.connected) {
     await wifiJoined(w, true);
   } else {
     msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: the device could not join “${esc(w.ssid)}” within 30 seconds. Check the password and that the router is in range, then save it again` : ' yet: choose a network above'}. Its setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.
       <div style="margin-top:10px"><button type="button" class="small" id="wifi-recheck">Check Again</button></div>`, 'warn');
-    $('wifi-recheck').onclick = async (ev) => {
-      ev.target.disabled = true;
-      try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { step(''); }
-    };
   }
 }
+// "Check Again" (it arrives with the message, after the old one fades out).
+$('wifi-result').addEventListener('click', async (ev) => {
+  const b = ev.target.closest('#wifi-recheck');
+  if (!b) return;
+  b.disabled = true;
+  try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { step(''); }
+});
 
 // Set the device's clock and time zone from this computer (it has no
 // battery-backed clock; it also syncs from the internet once on Wi-Fi).
@@ -784,7 +1052,7 @@ $('wifi-skip').onclick = async () => {
       clock = await setClock();
     }
   } catch { /* not connected over USB: still show the instructions */ }
-  finish({ connected: false, ap: ap || $('ap-name').textContent, clock });
+  finish({ connected: false, ap: ap || (swaps.get($('ap-name'))?.value ?? $('ap-name').textContent), clock });
 };
 
 

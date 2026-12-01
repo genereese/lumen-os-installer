@@ -17,6 +17,7 @@
     :root:not([data-theme="light"]) { --bg: #10121a; --card: #1b1e2a; --card2: #222634; --text: #e7e9f2; --dim: #9aa1b8; --border: rgba(255,255,255,.09); color-scheme: dark; }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--text);
     background: radial-gradient(1000px 600px at 10% 0%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 60%),
                 radial-gradient(800px 500px at 100% 100%, color-mix(in srgb, var(--accent2) 18%, transparent), transparent 60%), var(--bg);
@@ -25,9 +26,22 @@
     /* centred vertically in the window (still scrolls when taller) */
     box-sizing: border-box; min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; justify-content: center; }
   main > * { flex-shrink: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    main { animation: pagein .7s var(--ease) backwards; }
+  }
+  @keyframes pagein { from { opacity: 0; transform: translateY(10px); } }
+  /* A box whose height eases to fit its content whenever that changes
+     (flasher.js wraps the content in .slot-in), so nothing below it jumps. */
+  .slot-in { display: flow-root; }
+  .slot.sliding { overflow: clip; }
   #sky { position: fixed; inset: 0; width: 100vw; height: 100vh; z-index: 0; display: block; pointer-events: none; }
   /* The page sits on a dark Silk background: light text outside the card. */
-  html, body { background: #0b0d1c; }
+  html { background: #0b0d1c; overflow: hidden; }
+  /* The body scrolls, with room for its scrollbar kept even before the page
+     needs one: the page doesn't narrow, re-wrap or shift sideways the moment
+     it grows past the window, and the background shows under the scrollbar. */
+  body { background: transparent; height: 100vh; height: 100dvh; overflow-y: auto; scrollbar-gutter: stable;
+    scrollbar-width: thin; scrollbar-color: rgba(225,230,255,.28) transparent; }
   header h1 { color: #f3f5ff; text-shadow: 0 2px 18px rgba(0,0,0,.45); }
   header .sub { color: rgba(225,230,255,.72); }
   .card, .log-card { box-shadow: 0 24px 60px rgba(0,0,0,.45); }
@@ -42,7 +56,7 @@
   /* ---- the card ---- */
   .card { background: var(--card); border: 1px solid var(--border); border-radius: 20px; box-shadow: 0 20px 50px rgba(20,30,70,.10); overflow: hidden; }
   .tabs { position: relative; display: grid; grid-template-columns: repeat(4, 1fr); border-bottom: 1px solid var(--border); background: var(--card2); }
-  .tab { display: flex; align-items: center; justify-content: center; gap: 9px; height: 58px; border: 0; background: transparent; color: var(--dim); font: 600 14px/1 inherit; cursor: pointer; padding: 0 8px; transition: color .25s; }
+  .tab { display: flex; align-items: center; justify-content: center; gap: 9px; height: 58px; border: 0; background: transparent; color: var(--dim); font: 600 14px/1 inherit; cursor: pointer; padding: 0 8px; transition: color .25s, opacity .35s; }
   .tab:disabled { cursor: default; opacity: .45; }
   .tab.on { color: var(--text); }
   .tab .dot { width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; font-size: 12px; flex: none;
@@ -50,11 +64,13 @@
   .tab.on .dot { background: var(--accent); color: #fff; transform: scale(1.08); }
   .tab.done .dot { background: var(--ok); color: #fff; }
   .tab.done .dot b { display: none; }
-  .tab.done .dot::after { content: "✓"; font-weight: 700; }
+  .tab.done .dot::after { content: "✓"; font-weight: 700; display: inline-block; animation: tick .5s var(--ease); }
+  @keyframes tick { from { opacity: 0; transform: scale(.2) rotate(-40deg); } 60% { transform: scale(1.25); } }
   .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -4px; border-radius: 10px; }
   .ink { position: absolute; bottom: -1px; left: 0; height: 3px; width: 25%; border-radius: 3px 3px 0 0;
     background: linear-gradient(90deg, var(--accent), var(--accent2)); transition: transform .45s var(--ease); }
-  .viewport { overflow: hidden; transition: height .45s var(--ease); }
+  /* The card's height follows the panel sliding in (flasher.js, go()). */
+  .viewport { overflow: clip; }
   .track { display: flex; width: 400%; align-items: flex-start; transition: transform .5s var(--ease); }
   /* Inactive panels take no height, so the card fits the visible one. */
   .panel:not(.on) { max-height: 0; overflow: hidden; }
@@ -62,12 +78,13 @@
   .panel { width: 25%; padding: 26px 28px 28px; opacity: .25; transition: opacity .4s; }
   .panel.on { opacity: 1; }
   .panel h2 { margin: 0 0 4px; font-size: 19px; letter-spacing: -.01em; }
-  .panel > p.lead { margin: 0 0 20px; color: var(--dim); }
+  .panel > p.lead, .panel .slot-in > p.lead { margin: 0 0 20px; color: var(--dim); }
   @media (max-width: 560px) { .tab span.lbl { display: none; } .panel { padding: 20px 18px 22px; } }
-  @media (prefers-reduced-motion: reduce) { .track, .viewport, .ink { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .track, .ink { transition: none; } }
 
   /* ---- controls ---- */
-  button { font: inherit; height: 42px; padding: 0 18px; border-radius: 11px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer; transition: background .15s, transform .1s; }
+  button { font: inherit; height: 42px; padding: 0 18px; border-radius: 11px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer;
+    transition: background .2s, color .2s, border-color .2s, box-shadow .25s, opacity .25s, transform .1s; }
   button:hover:not(:disabled) { background: color-mix(in srgb, var(--text) 6%, transparent); }
   button:active:not(:disabled) { transform: scale(.98); }
   button.primary { background: var(--accent); color: #fff; border-color: transparent; font-weight: 600; box-shadow: 0 6px 16px color-mix(in srgb, var(--accent) 35%, transparent); }
@@ -91,6 +108,8 @@
   .hint summary { cursor: pointer; }
   .hint p { margin: 8px 0 0; }
   .status { font-size: 14px; color: var(--dim); }
+  #conn-status { margin: 12px 0 0; }
+  #conn-status:empty { display: none; }
 
   .opts { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 20px; }
   @media (max-width: 560px) { .opts { grid-template-columns: 1fr; } }
@@ -127,7 +146,7 @@
   .device.ready .dev-icon { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
   .dev-text { flex: 1; min-width: 0; }
   .dev-text b { display: block; overflow-wrap: anywhere; }
-  .dev-text small { display: block; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; }
+  .dev-text small { display: block; color: var(--dim); font-size: 13px; overflow-wrap: anywhere; transition: color .3s; }
   .dev-text small.err { color: var(--danger); }
   @media (max-width: 560px) { .device { flex-wrap: wrap; } .device button { width: 100%; } }
   fieldset { border: 0; margin: 0; padding: 0; min-width: 0; transition: opacity .35s; }
@@ -164,6 +183,17 @@
   .done-list li { display: flex; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 14px; }
   .done-list li:last-child { border-bottom: 0; }
   .done-list span:first-child { width: 20px; text-align: center; }
+  /* Arriving at Done: the check pops, then the summary rises in, one line after another. */
+  @media (prefers-reduced-motion: no-preference) {
+    .panel.on .done-hero .check { animation: popin .7s .15s var(--ease) backwards; }
+    .panel.on .done-list li { animation: rise .5s var(--ease) backwards; }
+    .panel.on .done-list li:nth-child(1) { animation-delay: .35s; }
+    .panel.on .done-list li:nth-child(2) { animation-delay: .43s; }
+    .panel.on .done-list li:nth-child(3) { animation-delay: .51s; }
+    .panel.on .done-list li:nth-child(4) { animation-delay: .59s; }
+  }
+  @keyframes popin { from { opacity: 0; transform: scale(.3); } 60% { transform: scale(1.1); } }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
 
   .log-card { margin-top: 16px; background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 12px 16px; }
   .log-card summary { cursor: pointer; color: var(--dim); font-size: 14px; }
@@ -175,7 +205,8 @@
 
   /* dialog */
   .dlg-back { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; background: rgba(10,12,22,.45); backdrop-filter: blur(4px); animation: dlgfade .18s ease-out; }
-  .dlg-back.out { opacity: 0; transition: opacity .16s; }
+  .dlg-back.out { opacity: 0; transition: opacity .18s; }
+  .dlg-back.out .dlg { opacity: 0; transform: translateY(6px) scale(.97); transition: opacity .18s ease-in, transform .18s ease-in; }
   .dlg { width: min(420px, 100%); background: var(--card); border: 1px solid var(--border); border-radius: 18px; padding: 24px 24px 20px; box-shadow: 0 30px 80px rgba(0,0,0,.35); text-align: center; animation: dlgpop .24s var(--ease); }
   .dlg h3 { margin: 10px 0 6px; font-size: 18px; }
   .dlg p { margin: 0; color: var(--dim); font-size: 14.5px; }
@@ -196,9 +227,9 @@
     <div><h1>Lumen OS Installer</h1><p class="sub">A MicroPython-based web desktop for ESP32, ESP32-S3 and ESP32-C3 devices.</p></div>
   </header>
 
-  <div id="unsupported" class="msg err" style="margin-bottom:16px" hidden>
+  <div class="slot"><div id="unsupported" class="msg err" style="margin-bottom:16px" hidden>
     This browser can't talk to USB serial devices. Use a desktop version of Chrome or Edge.
-  </div>
+  </div></div>
 
   <section class="card">
     <nav class="tabs" role="tablist" aria-label="Installation steps">
@@ -218,8 +249,10 @@
             <button class="primary big" id="connect">Connect</button>
             <button id="disconnect" hidden>Disconnect</button>
           </div>
-          <p id="conn-status" class="status" style="margin:12px 0 0"></p>
-          <dl id="chip-info" class="info" hidden></dl>
+          <div class="slot">
+            <p id="conn-status" class="status"></p>
+            <dl id="chip-info" class="info" hidden></dl>
+          </div>
           <details class="hint"><summary>Device not showing up?</summary>
             <p>Try another cable (some only carry power) and install the USB-serial driver for your device (CP210x or CH34x).
             If connecting fails, hold <b>BOOT</b>, tap <b>RESET</b>/<b>EN</b>, release BOOT, then click Connect again.</p>
@@ -234,15 +267,15 @@
         <div class="panel" role="tabpanel" id="p1">
           <h2>Install Lumen OS</h2>
           <p class="lead">Lumen OS for your chip is ready. Choose how to install it.</p>
-          <p class="lead" id="fw-desc" hidden></p>
-          <div class="opts">
+          <div class="slot"><p class="lead" id="fw-desc" hidden></p></div>
+          <div class="slot"><div class="opts">
             <label class="opt" id="opt-keep"><input type="radio" name="mode" value="keep" checked>
               <span><b>Update</b><small>Replaces the firmware. Your files and settings stay.</small></span></label>
             <label class="opt" id="opt-erase"><input type="radio" name="mode" value="erase">
               <span><b>Clean Install</b><small>Erases everything first. Best for a new device.</small></span></label>
-          </div>
+          </div></div>
           <div class="row"><button class="primary big" id="install">Install</button><span id="fw-size" class="status"></span></div>
-          <div id="progress" hidden><div class="bar"><i id="bar"></i></div><div id="progress-text" class="status"></div></div>
+          <div class="slot"><div id="progress" hidden><div class="bar"><i id="bar"></i></div><div id="progress-text" class="status"></div></div></div>
         </div>
 
         <!-- 3. Wi-Fi -->
@@ -254,7 +287,7 @@
           <div class="step-h"><span class="num">1</span>Device</div>
           <div class="device" id="dev">
             <div class="dev-icon" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v13"/><path d="M8.5 6.5 12 3l3.5 3.5"/><path d="M7 11v2.5a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2V11"/><circle cx="12" cy="19" r="2"/></svg></div>
-            <div class="dev-text"><b id="dev-title">No Device Chosen</b><small id="dev-sub">Plug in the device, then choose its USB port.</small></div>
+            <div class="dev-text slot"><b id="dev-title">No Device Chosen</b><small id="dev-sub">Plug in the device, then choose its USB port.</small></div>
             <button type="button" class="primary" id="dev-choose">Choose Device</button>
           </div>
 
@@ -264,7 +297,7 @@
               <span id="scan-status" class="status"></span>
               <button type="button" class="small" id="wifi-scan">Scan for Networks</button>
             </div>
-            <div id="nets" class="nets" hidden></div>
+            <div class="slot"><div id="nets" class="nets" hidden></div></div>
             <form id="wifi-form">
               <div class="grid2">
                 <label class="field">Network Name<input type="text" id="ssid" autocomplete="off" placeholder="Pick one above or type it"></label>
@@ -275,10 +308,10 @@
               </div>
             </form>
           </fieldset>
-          <div id="wifi-result"></div>
+          <div class="slot"><div id="wifi-result"></div></div>
 
-          <p class="skip">No Wi-Fi for now? <button type="button" class="link" id="wifi-skip">Skip this step</button>:
-            the device starts its own setup network, <b id="ap-name">Lumen-XXXX</b>, and the desktop opens at <b>http://192.168.4.1</b>.</p>
+          <div class="slot"><p class="skip">No Wi-Fi for now? <button type="button" class="link" id="wifi-skip">Skip this step</button>:
+            the device starts its own setup network, <b id="ap-name">Lumen-XXXX</b>, and the desktop opens at <b>http://192.168.4.1</b>.</p></div>
         </div>
 
         <!-- 4. Done -->
@@ -295,7 +328,7 @@
     </div>
   </section>
 
-  <details class="log-card" id="log-box"><summary>Device Log</summary><pre class="log" id="log" aria-live="polite"></pre></details>
+  <details class="log-card" id="log-box"><summary>Device Log</summary><div class="slot"><pre class="log" id="log" aria-live="polite"></pre></div></details>
 </main>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/crypto-js/4.2.0/crypto-js.min.js"></script>
 <script type="module" src="flasher.js"></script>
