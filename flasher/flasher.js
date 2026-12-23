@@ -704,9 +704,9 @@ function step(text) { swap($(stepEl), text ? `<span class="spin-sm"></span>${esc
 
 // ---- 1. Device: the USB port of a device running Lumen OS
 let deviceReady = false, deviceBusy = false;
-let devAction = 'choose';            // what the device card's button does: choose | install
+let devAction = 'choose';            // what the device card's button does: choose | install | skip
 let devShown = {};                   // the state and title on the card
-function setDevice(state, title, sub, subIsHtml = false) {
+function setDevice(state, title, sub, { html: subIsHtml = false, skip = false } = {}) {
   // Still busy with the same title: a countdown ticking, no fade.
   const tick = state === 'busy' && state === devShown.state && title === devShown.title;
   devShown = { state, title };
@@ -718,10 +718,10 @@ function setDevice(state, title, sub, subIsHtml = false) {
   const body = subIsHtml ? sub : esc(sub);
   swap(s, state === 'busy' ? `<span class="spin-sm"></span>${body}` : body, { html: true, instant: tick });
   const b = $('dev-choose');
-  b.disabled = state === 'busy';
-  relabel(b, state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device');
-  b.classList.toggle('primary', state !== 'ready');
-  devAction = 'choose';
+  b.disabled = state === 'busy' && !skip;
+  relabel(b, skip ? 'Choose Another Network' : state === 'ready' ? 'Change' : state === 'error' ? 'Try Again' : 'Choose Device');
+  b.classList.toggle('primary', state !== 'ready' && !skip);
+  devAction = skip ? 'skip' : 'choose';
   deviceBusy = state === 'busy';
   deviceReady = state === 'ready';
   $('wifi-net').disabled = !deviceReady;
@@ -754,20 +754,38 @@ const ipLink = (w) => `<a href="http://${esc(w.ip)}/" target="_blank">http://${e
 // Right after a restart (installing, or opening the port on boards whose
 // USB chip resets them) the device is still joining its saved network: keep
 // asking for a while before saying it isn't connected. show(seconds left).
-async function waitJoin(w, show, limit = 30000) {
+// joining.stop() ends the wait early (w.skipped). look: after a few seconds,
+// see which networks are around; when the saved one isn't among them (the
+// device was moved), stop there (w.away). w.nets: the networks, if looked.
+let joining = null;
+async function waitJoin(w, show, { limit = 30000, look = false } = {}) {
   const t0 = Date.now();
-  while (!w.connected && w.ssid && Date.now() - t0 < limit) {
-    show(Math.ceil((limit - (Date.now() - t0)) / 1000));
-    await sleep(1200);
-    w = await wifiStatus();
-  }
+  let wake, nets = null;
+  const stopped = new Promise((res) => { wake = res; });
+  const me = joining = { skipped: false, stop() { me.skipped = true; wake(); } };
+  try {
+    while (!w.connected && w.ssid && Date.now() - t0 < limit) {
+      show(Math.ceil((limit - (Date.now() - t0)) / 1000));
+      await Promise.race([sleep(1200), stopped]);
+      if (me.skipped) return { ...w, skipped: true, nets };
+      w = await wifiStatus();
+      if (look && !w.connected && !me.skipped && Date.now() - t0 > 8000) {
+        look = false;
+        nets = await scanNets().catch(() => null);
+        if (nets?.length && !nets.some(([ssid]) => ssid === w.ssid)) {
+          w = await wifiStatus();     // (it may have joined meanwhile: a hidden network)
+          if (!w.connected) return { ...w, away: true, nets };
+        }
+      }
+    }
+  } finally { if (joining === me) joining = null; }
   return w;
 }
 
 // On Wi-Fi: say so, with its address. advance: go on to the Done step.
 async function wifiJoined(w, advance) {
   swap($('ap-name'), w.ap_ssid || 'Lumen-XXXX');
-  setDevice('ready', devTitle(w), `On Wi-Fi “${esc(w.ssid)}” at ${ipLink(w)}`, true);
+  setDevice('ready', devTitle(w), `On Wi-Fi “${esc(w.ssid)}” at ${ipLink(w)}`, { html: true });
   msg($('wifi-result'), `<b>Connected!</b> The device is on <b>${esc(w.ssid)}</b> at ${ipLink(w)}<br><br>
     <a href="http://${esc(w.ip)}/" target="_blank" style="display:inline-block;padding:10px 18px;border-radius:10px;background:var(--accent);color:#fff;text-decoration:none;font-weight:600">Open Lumen OS →</a>
     <span class="sub" style="margin-left:10px">or <a href="http://${esc(w.host)}.local/" target="_blank">http://${esc(w.host)}.local/</a></span>`, 'ok');
@@ -786,16 +804,18 @@ async function chooseDevice({ afterInstall = false } = {}) {
     step('Waiting for Lumen OS…');
     let w = await wifiStatus();
     swap($('ap-name'), w.ap_ssid || 'Lumen-XXXX');
-    w = await waitJoin(w, (left) => setDevice('busy', devTitle(w), `Joining “${w.ssid}”… (up to ${left} s)`));
+    w = await waitJoin(w, (left) => setDevice('busy', devTitle(w), `Joining “${w.ssid}”… (up to ${left} s)`, { skip: true }), { look: true });
     stepEl = 'scan-status';
     if (w.connected) {
       await wifiJoined(w, afterInstall);
       return;
     }
-    setDevice('ready', devTitle(w), w.ssid
-      ? `Not on Wi-Fi: couldn’t join “${w.ssid}” within 30 seconds. Pick the network below and enter its password again.`
+    setDevice('ready', devTitle(w), w.away
+      ? `The saved network “${w.ssid}” isn’t in range here. Pick a network below.`
+      : w.skipped ? `Not on Wi-Fi: stopped waiting for “${w.ssid}”. Pick a network below.`
+      : w.ssid ? `Not on Wi-Fi: couldn’t join “${w.ssid}” within 30 seconds. Pick the network below and enter its password again.`
       : 'Not on Wi-Fi yet. Pick a network below.');
-    $('wifi-scan').click();
+    if (w.nets?.length) showNets(w.nets); else $('wifi-scan').click();
   } catch (e) {
     stepEl = 'scan-status';
     reveal($('nets'), false);
@@ -807,6 +827,7 @@ async function chooseDevice({ afterInstall = false } = {}) {
 
 $('dev-choose').onclick = async () => {
   if (devAction === 'install') { go(1); return; }
+  if (devAction === 'skip') { $('dev-choose').disabled = true; joining?.stop(); return; }
   if (deviceReady) {                  // "Change": pick another port
     await closeSerial();
     port = null;
@@ -936,6 +957,7 @@ let netList = [];
 $('nets').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-i]');
   if (!b) return;
+  joining?.stop();                    // another network was picked: no use waiting for the last one
   const [ssid, , , secure] = netList[b.dataset.i];
   $('nets').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
   $('ssid').value = ssid;
@@ -945,6 +967,35 @@ $('nets').addEventListener('click', (e) => {
   (secure ? $('pass') : $('wifi-save')).focus();
 });
 
+// The networks around the device: [[name, rssi, channel, needs a password]].
+// None at all usually means it was busy joining: ask once more.
+async function scanNets() {
+  const ask = async () => {
+    try {
+      return JSON.parse(await replRun('import lumen,json;print(json.dumps(lumen.wifi_scan()))', 15000));
+    } catch (e) {
+      if (!/AttributeError/.test(e.message)) throw e;
+      // Older firmware: fall back to MicroPython's network module.
+      return JSON.parse(await replRun("import network,json;print(json.dumps([[s[0].decode(),s[3],s[2],s[4]>0] for s in network.WLAN(network.STA_IF).scan()]))", 15000));
+    }
+  };
+  const list = await ask();
+  return list.length ? list : ask();
+}
+
+function showNets(list) {
+  netList = list;
+  const box = $('nets');
+  reveal(box);
+  swap(box, list.length
+    ? list.map(([ssid, rssi, ch, secure], i) =>
+      `<button type="button" class="fresh" style="animation-delay:${Math.min(i, 8) * 40}ms" data-i="${i}">${bars(rssi)}<span class="ssid">${esc(ssid)}</span><span class="sub">${secure ? '🔒' : 'open'} · ch ${ch}</span></button>`).join('')
+    : '<div class="msg warn" style="margin:0">No networks found. Move the device closer to the router and scan again.</div>',
+  { html: true, kids: true });
+  swap($('scan-status'), `${list.length} network${list.length === 1 ? '' : 's'}`);
+  relabel($('wifi-scan'), 'Scan Again');
+}
+
 $('wifi-scan').onclick = async () => {
   if (!deviceReady) return;
   const btn = $('wifi-scan');
@@ -953,24 +1004,7 @@ $('wifi-scan').onclick = async () => {
   try {
     await openSerial();
     step('Scanning…');
-    let list;
-    try {
-      list = JSON.parse(await replRun('import lumen,json;print(json.dumps(lumen.wifi_scan()))', 15000));
-    } catch (e) {
-      if (!/AttributeError/.test(e.message)) throw e;
-      // Older firmware: fall back to MicroPython's network module.
-      list = JSON.parse(await replRun("import network,json;print(json.dumps([[s[0].decode(),s[3],s[2],s[4]>0] for s in network.WLAN(network.STA_IF).scan()]))", 15000));
-    }
-    netList = list;
-    const box = $('nets');
-    reveal(box);
-    swap(box, list.length
-      ? list.map(([ssid, rssi, ch, secure], i) =>
-        `<button type="button" class="fresh" style="animation-delay:${Math.min(i, 8) * 40}ms" data-i="${i}">${bars(rssi)}<span class="ssid">${esc(ssid)}</span><span class="sub">${secure ? '🔒' : 'open'} · ch ${ch}</span></button>`).join('')
-      : '<div class="msg warn" style="margin:0">No networks found. Move the device closer to the router and scan again.</div>',
-    { html: true, kids: true });
-    swap($('scan-status'), `${list.length} network${list.length === 1 ? '' : 's'}`);
-    relabel(btn, 'Scan Again');
+    showNets(await scanNets());
   } catch (e) {
     swap($('scan-status'), '');
     reveal($('nets'), false);
@@ -981,14 +1015,17 @@ $('wifi-scan').onclick = async () => {
 };
 
 // "Save and Connect" only once there is a network name to save.
-const syncSave = () => { $('wifi-save').disabled = !$('ssid').value.trim(); };
+// Not while the last one is still being saved and joined.
+let saving = false;
+const syncSave = () => { $('wifi-save').disabled = saving || !$('ssid').value.trim(); };
+const setSaving = (on) => { saving = on; $('wifi-scan').disabled = on; syncSave(); };
 $('ssid').addEventListener('input', syncSave);
 
 $('wifi-form').onsubmit = async (e) => {
   e.preventDefault();
   const ssid = $('ssid').value.trim(), pass = $('pass').value;
-  if (!ssid || !deviceReady) return;
-  $('wifi-save').disabled = true;
+  if (!ssid || !deviceReady || saving) return;
+  setSaving(true);
   swap($('wifi-result'), '', { html: true });
   try {
     await openSerial();
@@ -996,12 +1033,12 @@ $('wifi-form').onsubmit = async (e) => {
     await replRun(`import lumen;lumen.wifi_connect(${pyStr(ssid)},${pyStr(pass)})`);
     $('pass').value = '';
     msg($('wifi-result'), `<span class="spin-sm"></span> Saved. The device is joining <b>${esc(ssid)}</b>…`, 'ok');
-    await sleep(6000);
+    await sleep(2000);                // (it leaves the old network first)
     await checkWifi();
   } catch (err) {
     msg($('wifi-result'), esc(err.message), 'err');
   } finally {
-    syncSave();
+    setSaving(false);
     step('');
   }
 };
@@ -1013,23 +1050,26 @@ async function checkWifi() {
   let w = await ask();
   let ticking = false;                // the countdown fades in once, then just counts
   w = await waitJoin(w, (left) => {
-    msg($('wifi-result'), `<span class="spin-sm"></span> Waiting for the device to join <b>${esc(w.ssid)}</b>… (up to ${left} s)`, 'ok', ticking);
+    msg($('wifi-result'), `<span class="spin-sm"></span> Waiting for the device to join <b>${esc(w.ssid)}</b>… (up to ${left} s)
+      <div style="margin-top:10px"><button type="button" class="small" id="wifi-stop">Stop Waiting</button></div>`, 'ok', ticking);
     ticking = true;
   });
   swap($('ap-name'), w.ap_ssid);
   if (w.connected) {
     await wifiJoined(w, true);
   } else {
-    msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: the device could not join “${esc(w.ssid)}” within 30 seconds. Check the password and that the router is in range, then save it again` : ' yet: choose a network above'}. Its setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.
+    msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: ${w.skipped ? `stopped waiting for “${esc(w.ssid)}”` : `the device could not join “${esc(w.ssid)}” within 30 seconds`}. Check the password and that the router is in range, then save it again` : ' yet: choose a network above'}. Its setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.
       <div style="margin-top:10px"><button type="button" class="small" id="wifi-recheck">Check Again</button></div>`, 'warn');
   }
 }
 // "Check Again" (it arrives with the message, after the old one fades out).
 $('wifi-result').addEventListener('click', async (ev) => {
+  if (ev.target.closest('#wifi-stop')) { joining?.stop(); return; }
   const b = ev.target.closest('#wifi-recheck');
-  if (!b) return;
+  if (!b || saving) return;
   b.disabled = true;
-  try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { step(''); }
+  setSaving(true);
+  try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { setSaving(false); step(''); }
 });
 
 // Set the device's clock and time zone from this computer (it has no
