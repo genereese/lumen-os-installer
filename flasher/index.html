@@ -158,6 +158,10 @@
   .nets { border: 1px solid var(--border); border-radius: 14px; overflow: hidden; margin-bottom: 16px; max-height: 248px; overflow-y: auto; }
   .nets button { display: flex; width: 100%; align-items: center; gap: 12px; height: auto; padding: 11px 14px; border: 0; border-bottom: 1px solid var(--border); border-radius: 0; text-align: left; box-shadow: none; }
   .nets button:last-child { border-bottom: 0; }
+  /* "Other Network…" stays in reach under a long list */
+  .nets button.other { position: sticky; bottom: 0; border-top: 1px solid var(--border); background: var(--card); color: var(--dim); }
+  .nets button.other.on { background: color-mix(in srgb, var(--accent) 12%, var(--card)); color: inherit; }
+  .nets button.other .plus { width: 18px; text-align: center; font-weight: 600; }
   .nets button.on { background: color-mix(in srgb, var(--accent) 12%, transparent); }
   .nets .ssid { flex: 1; font-weight: 500; }
   .nets .sig { display: inline-flex; gap: 2px; align-items: flex-end; height: 14px; }
@@ -298,15 +302,15 @@
               <button type="button" class="small" id="wifi-scan">Scan for Networks</button>
             </div>
             <div class="slot"><div id="nets" class="nets" hidden></div></div>
-            <form id="wifi-form">
+            <div class="slot"><form id="wifi-form" hidden>
               <div class="grid2">
-                <label class="field">Network Name<input type="text" id="ssid" autocomplete="off" placeholder="Pick one above or type it"></label>
-                <label class="field">Password<input type="password" id="pass" autocomplete="off"></label>
+                <label class="field">Network Name<input type="text" id="ssid" autocomplete="off" placeholder="Type its name"></label>
+                <label class="field" id="pass-field">Password<input type="password" id="pass" autocomplete="off"></label>
               </div>
               <div class="row" style="margin-top:16px">
                 <button class="primary" type="submit" id="wifi-save" disabled>Save and Connect</button>
               </div>
-            </form>
+            </form></div>
           </fieldset>
           <div class="slot"><div id="wifi-result"></div></div>
 

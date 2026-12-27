@@ -926,6 +926,7 @@ async function chooseDevice({ afterInstall = false } = {}) {
   } catch (e) {
     stepEl = 'scan-status';
     reveal($('nets'), false);
+    pickNet(null);
     await closeSerial();
     port = null;                      // so "Try Again" asks for the port
     setDevice('error', 'Could Not Reach the Device', e.message || String(e));
@@ -940,6 +941,7 @@ $('dev-choose').onclick = async () => {
     port = null;
     usbOtg = false;
     reveal($('nets'), false);
+    pickNet(null);
     swap($('wifi-result'), '', { html: true });
   }
   chooseDevice();
@@ -1065,14 +1067,35 @@ $('nets').addEventListener('click', (e) => {
   const b = e.target.closest('button[data-i]');
   if (!b) return;
   joining?.stop();                    // another network was picked: no use waiting for the last one
-  const [ssid, , , secure] = netList[b.dataset.i];
-  $('nets').querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b));
-  $('ssid').value = ssid;
-  $('pass').value = '';
-  $('pass').placeholder = secure ? 'Wi-Fi password' : 'No password needed';
-  syncSave();
-  (secure ? $('pass') : $('wifi-save')).focus();
+  pickNet(b.dataset.i === 'other' ? OTHER : netList[b.dataset.i]);
+  (picked === OTHER ? $('ssid') : picked[3] ? $('pass') : $('wifi-save')).focus();
 });
+
+// The name and password fields show once a network is picked, and the password
+// only if that network has one. "Other Network…" is for one that doesn't show
+// itself: its name is typed. pickNet(null): none picked, the fields go away.
+const OTHER = ['', 0, 0, true];
+let picked = null;
+function pickNet(net) {
+  picked = net;
+  markPicked();
+  if (net) {
+    $('ssid').value = net[0];
+    $('pass').value = '';
+    $('pass').placeholder = net === OTHER ? 'Leave empty if it has none' : 'Wi-Fi password';
+    const shown = !$('wifi-form').hidden;
+    if (shown) reveal($('pass-field'), net[3]); else $('pass-field').hidden = !net[3];
+  }
+  reveal($('wifi-form'), !!net);
+  syncSave();
+}
+function markPicked() {
+  for (const b of $('nets').querySelectorAll('button')) {
+    const on = !!picked && (b.dataset.i === 'other' ? picked === OTHER : picked !== OTHER && netList[b.dataset.i]?.[0] === picked[0]);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on);
+  }
+}
 
 // The networks around the device: [[name, rssi, channel, needs a password]].
 // None at all usually means it was busy joining: ask once more.
@@ -1092,12 +1115,16 @@ async function scanNets() {
 
 function showNets(list) {
   netList = list;
+  // Scanned again: what was picked (and typed) stays if it is still there.
+  if (picked && picked !== OTHER && !list.some((n) => n[0] === picked[0])) pickNet(null);
+  const on = (n) => (picked && picked !== OTHER && n[0] === picked[0] ? ' on' : '');
   const box = $('nets');
   reveal(box);
-  swap(box, list.length
+  swap(box, (list.length
     ? list.map(([ssid, rssi, ch, secure], i) =>
-      `<button type="button" class="fresh" style="animation-delay:${Math.min(i, 8) * 40}ms" data-i="${i}">${bars(rssi)}<span class="ssid">${esc(ssid)}</span><span class="sub">${secure ? '🔒' : 'open'} · ch ${ch}</span></button>`).join('')
-    : '<div class="msg warn" style="margin:0">No networks found. Move the device closer to the router and scan again.</div>',
+      `<button type="button" class="fresh${on(list[i])}" aria-pressed="${!!on(list[i])}" style="animation-delay:${Math.min(i, 8) * 40}ms" data-i="${i}">${bars(rssi)}<span class="ssid">${esc(ssid)}</span><span class="sub">${secure ? '🔒' : 'open'} · ch ${ch}</span></button>`).join('')
+    : '<div class="msg warn" style="margin:0">No networks found. Move the device closer to the router and scan again.</div>')
+    + `<button type="button" class="fresh other${picked === OTHER ? ' on' : ''}" aria-pressed="${picked === OTHER}" style="animation-delay:${Math.min(list.length, 9) * 40}ms" data-i="other"><span class="plus" aria-hidden="true">+</span><span class="ssid">Other Network…</span></button>`,
   { html: true, kids: true });
   swap($('scan-status'), `${list.length} network${list.length === 1 ? '' : 's'}`);
   relabel($('wifi-scan'), 'Scan Again');
@@ -1165,6 +1192,8 @@ async function checkWifi() {
   if (w.connected) {
     await wifiJoined(w, true);
   } else {
+    // The password is worth another look: bring its field up.
+    if (!picked && w.ssid) pickNet(netList.find((n) => n[0] === w.ssid) || null);
     msg($('wifi-result'), `Not connected to Wi-Fi${w.ssid ? `: ${w.skipped ? `stopped waiting for “${esc(w.ssid)}”` : `the device could not join “${esc(w.ssid)}” within 30 seconds`}. Check the password and that the router is in range, then save it again` : ' yet: choose a network above'}. Its setup network <b>${esc(w.ap_ssid)}</b> ${w.ap_active ? 'is on at http://' + esc(w.ap_ip) + '/' : 'is off'}.
       <div style="margin-top:10px"><button type="button" class="small" id="wifi-recheck">Check Again</button></div>`, 'warn');
   }
