@@ -419,6 +419,110 @@ function showInstallOptions(found) {
   return note;
 }
 
+// ---- boards whose own program runs the USB port
+// A chip with USB built in (ESP32-S3, S2) can run firmware that takes the USB
+// port over: MicroPython, CircuitPython, many Arduino programs. It doesn't
+// listen to the control lines, but can be asked to restart in flashing mode.
+// It then comes back as another USB device: the chip's own.
+const ESPRESSIF = 0x303A, CHIP_USB = [0x1001, 0x0002, 0x0009];   // the chip's own USB, not a program's
+const hasOwnUsb = (p) => {
+  const { usbVendorId: v, usbProductId: id } = p.getInfo();
+  return v === ESPRESSIF && !CHIP_USB.includes(id);
+};
+// For MicroPython or CircuitPython, whose program was stopped first (Ctrl-C).
+const TO_FLASHING = `exec(${JSON.stringify(`import sys
+if sys.platform=='esp32':
+ import machine
+ machine.bootloader()
+else:
+ import microcontroller as m
+ m.on_next_reset(m.RunMode.BOOTLOADER)
+ m.reset()
+`)})\r`;
+
+// Resolves true once the port is gone from USB (or was before), false after ms.
+function portGone(p, ms) {
+  return new Promise((done) => {
+    const end = (v) => { clearTimeout(t); p.removeEventListener('disconnect', gone); done(v); };
+    const gone = () => end(true);
+    const t = setTimeout(() => end(p.connected === false), ms);
+    p.addEventListener('disconnect', gone);
+  });
+}
+
+// The browser's port list, only with chips showing their own USB. Call it right
+// after a click: browsers open the list for nothing else.
+async function chooseChipPort() {
+  try {
+    return await navigator.serial.requestPort({ filters: CHIP_USB.map((id) => ({ usbVendorId: ESPRESSIF, usbProductId: id })) });
+  } catch { throw new Error('Cancelled: the device\u2019s new port was not chosen'); }
+}
+
+// Ask the program on the board to restart in flashing mode, and take the port
+// it comes back as. False if it didn't react (then it is done by hand).
+async function askForFlashing() {
+  // A port the browser already knows (used here before) needs no choosing.
+  let back = null;
+  const seen = (e) => { const i = e.target.getInfo?.(); if (i?.usbVendorId === ESPRESSIF && CHIP_USB.includes(i.usbProductId)) back = e.target; };
+  navigator.serial.addEventListener('connect', seen);
+  try {
+    connStatus('Asking the device to switch to flashing mode…');
+    const old = port;
+    let left = false;
+    // Python first; then the sign Arduino programs know: opened at 1200 baud.
+    for (const how of ['python', 'arduino']) {
+      const gone = portGone(old, how === 'python' ? 3500 : 3000);
+      try {
+        await withTimeout(old.open({ baudRate: how === 'python' ? 115200 : 1200 }), 4000, 'The port did not open');
+        if (how === 'python') {
+          await old.setSignals({ dataTerminalReady: true }).catch(() => {});
+          const w = old.writable.getWriter();
+          const type = (t) => withTimeout(w.write(new TextEncoder().encode(t)), 1500, 'The device takes no input');
+          try {
+            await type('\r\x03\x03');       // stop its program, then give Python a moment
+            await sleep(500);
+            await type('\r');
+            await sleep(200);
+            await type(TO_FLASHING);
+          } catch (e) { w.abort().catch(() => {}); throw e; } finally { w.releaseLock(); }
+        } else {
+          await old.setSignals({ dataTerminalReady: false }).catch(() => {});
+        }
+      } catch (e) { logLine(`Asking for flashing mode (${how}): ${e.message || e}`); }
+      if (how === 'arduino') await old.close().catch(() => {});
+      left = await gone;
+      if (how === 'python') await old.close().catch(() => {});
+      if (left) break;
+    }
+    if (!left) return false;
+    logLine('The device restarted in flashing mode.');
+    for (let i = 0; i < 25 && !back; i++) await sleep(100);
+    if (!back) {
+      const go = await dialog({
+        title: 'Choose the Device Again',
+        text: 'It switched to flashing mode and came back as a new USB port, usually called \u201cUSB JTAG/serial debug unit\u201d. Click Choose Port and pick it. If there are several with that name, unplug the other devices first.',
+        ok: 'Choose Port', cancel: 'Cancel',
+      });
+      if (!go) throw new Error('Cancelled: the device\u2019s new port was not chosen');
+      back = await chooseChipPort();
+    }
+    port = back;
+    connStatus('Talking to the bootloader…');
+    return true;
+  } finally {
+    navigator.serial.removeEventListener('connect', seen);
+  }
+}
+
+// Restart the chip into its firmware. A chip that was asked to start in flashing
+// mode (above) keeps doing so until this mark is cleared; esptool-js leaves it.
+const FLASHING_MARK = { 'ESP32-S3': 0x6000812C, 'ESP32-S2': 0x3F40812C };
+async function restartChip() {
+  const reg = FLASHING_MARK[loader.chip?.CHIP_NAME];
+  if (reg) await loader.writeReg(reg, 0, 1).catch((e) => logLine(`Could not clear the flashing mark (${e.message || e}).`));
+  await loader.after('hard_reset', usbOtg);
+}
+
 // Put the board into flashing mode by hand, then connect without resetting it.
 // Throws if the user cancels or the board still doesn't answer.
 async function connectByHand() {
@@ -429,10 +533,12 @@ async function connectByHand() {
       text: (tries === 1
         ? 'This device couldn\u2019t be switched to flashing mode automatically on this USB port. '
         : 'The device didn\u2019t answer. ')
-        + 'On the board: hold the BOOT button, press and release EN (or RST), then let go of BOOT. Then click Connect.',
+        + 'On the board: hold the BOOT button, press and release EN (or RST), then let go of BOOT. Then click Connect'
+        + (hasOwnUsb(port) ? ' and pick the port it comes back as, usually \u201cUSB JTAG/serial debug unit\u201d.' : '.'),
       ok: 'Connect', cancel: 'Cancel',
     });
     if (!go) throw new Error('Cancelled: the device was not put in flashing mode');
+    if (hasOwnUsb(port)) port = await chooseChipPort();   // in flashing mode it is another USB device
     connStatus('Connecting…');
     resetMode = 'no_reset';
     try {
@@ -457,6 +563,7 @@ $('connect').onclick = async () => {
     if (!port) port = await navigator.serial.requestPort();
     connStatus('Talking to the bootloader…');
     resetMode = 'default_reset';
+    if (hasOwnUsb(port) && !await askForFlashing()) manualPorts.add(port);
     let speed = 460800;                   // steps down automatically if the link is unreliable
     if (manualPorts.has(port)) {
       await connectByHand();              // this port needed BOOT + EN before: go straight there
@@ -665,7 +772,7 @@ $('install').onclick = async () => {
     }
 
     say('Restarting the device…');
-    await loader.after('hard_reset', usbOtg);
+    await restartChip();
     await closeLoader();
     say('<b>Installed and verified.</b> Lumen OS is starting.', 'done', true);
     setTimeout(() => markDone(1), 150);
@@ -850,7 +957,7 @@ async function openSerial() {
   if (loader) {
     // Boards that needed BOOT + EN usually can't be restarted from here either.
     step(manualPorts.has(port) ? 'Press RESET (EN) on the board to start Lumen OS…' : 'Restarting the device into Lumen OS…');
-    try { await loader.after('hard_reset', usbOtg); } catch { /* reset by hand if needed */ }
+    try { await restartChip(); } catch { /* reset by hand if needed */ }
     await closeLoader();
     await sleep(usbOtg ? 300 : 3000);
   }
