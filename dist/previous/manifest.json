@@ -1,16 +1,16 @@
 ﻿{
     "name":  "Lumen OS",
-    "version":  "1.0.12",
-    "build":  122,
-    "built":  "2026-12-27T06:42:15",
+    "version":  "1.0.13",
+    "build":  123,
+    "built":  "2026-12-27T06:55:18",
     "builds":  [
                    {
                        "chip":  "ESP32-S3",
                        "file":  "lumen-esp32s3.bin",
                        "app":  "lumen-esp32s3-app.bin",
-                       "id":  "f236205f4e001af5f5faaa5854bce0da111a493232bca72456b39d1531b4c736",
-                       "app_size":  2804320,
-                       "size":  2935392,
+                       "id":  "fbaf1cf3ac7f36ff297de1652653f2172835f04eb31db00a7532a479d3e55c8b",
+                       "app_size":  2804432,
+                       "size":  2935504,
                        "parts":  [
                                      {
                                          "file":  "lumen-esp32s3-bootloader.bin",
@@ -37,9 +37,9 @@
                        "chip":  "ESP32",
                        "file":  "lumen-esp32.bin",
                        "app":  "lumen-esp32-app.bin",
-                       "id":  "1a30f970ec95ae1fa6763a76d6e95fb2e6d34aa0a12b8cf1a016218519bf9547",
-                       "app_size":  2625296,
-                       "size":  2690832,
+                       "id":  "71a22b475f72cc1dda8a5721355298cadaef67c9c4bcca22274e5f6c6b2fec47",
+                       "app_size":  2625424,
+                       "size":  2690960,
                        "parts":  [
                                      {
                                          "file":  "lumen-esp32-bootloader.bin",
@@ -68,9 +68,9 @@
                        "chip":  "ESP32-C3",
                        "file":  "lumen-esp32c3.bin",
                        "app":  "lumen-esp32c3-app.bin",
-                       "id":  "3c7aa8c3fb6be0a8e8215bc1e2962e2908f84e14f1bf95167d7678f62885bbb8",
-                       "app_size":  2725088,
-                       "size":  2790624,
+                       "id":  "deb04718496a21fc8a1af14d3e95e7ea77ea4b617331b6211224850cba936ec8",
+                       "app_size":  2725200,
+                       "size":  2790736,
                        "parts":  [
                                      {
                                          "file":  "lumen-esp32c3-bootloader.bin",
