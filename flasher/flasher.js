@@ -804,6 +804,47 @@ $('install').onclick = async () => {
 // ---------------------------------------------------------------- serial REPL (Wi-Fi setup)
 const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error(what)), ms))]);
 
+// ---- A device that keeps restarting. When its supply voltage drops too low the chip
+// says so and restarts, usually as its Wi-Fi switches on: over and over with a weak
+// cable or hub. On the chip's own USB its words are lost with the port, which keeps
+// going away instead (that can have other causes too).
+const RECENT = 20000;
+const recent = (list) => list.filter((t) => performance.now() - t < RECENT);
+let dips = [], losses = [], heard = '';
+function listen(text) {
+  heard += text;
+  for (let m; (m = /Brownout detector was triggered|Started \(power dip/.exec(heard));) {
+    heard = heard.slice(m.index + m[0].length);
+    // (the start after a dip mentions the same one again, about a second later)
+    if (m[0][0] === 'B' || !dips.length || performance.now() - dips.at(-1) > 3000) dips = [...recent(dips), performance.now()];
+  }
+  heard = heard.slice(-60);
+}
+navigator.serial?.addEventListener('disconnect', () => { losses = [...recent(losses), performance.now()]; });
+
+// Throws once it is clear that waiting any longer is no use.
+function checkPower() { if (recent(dips).length > 1) throw new Error(LOW_POWER); }
+const LOW_POWER = 'The device isn’t getting enough power: it keeps restarting.';
+const KEEPS_LEAVING = 'The device keeps disconnecting from USB.';
+// What went wrong, in words: { title, text, tips }.
+function explain(e) {
+  const low = recent(dips).length > 0, leaving = !low && recent(losses).length > 2;
+  if (!low && !leaving) return { title: 'Could Not Reach the Device', text: e.message || String(e) };
+  return {
+    title: low ? 'Not Enough Power' : 'The Device Keeps Disconnecting',
+    text: low ? LOW_POWER : KEEPS_LEAVING,
+    tips: `<b>${low ? 'The device reports that its voltage drops too low.' : 'It is probably restarting, often because it isn’t getting enough power.'}</b>${low ? ' Lumen OS is fine and doesn’t need installing again.' : ''} Try these, one at a time:
+      <ul style="margin:8px 0 0;padding-left:20px"><li>Plug it straight into the computer, not into a USB hub.</li><li>Use another USB cable, a short one if you can.</li>
+      <li>If the board has two USB ports, use the other one.</li><li>Unplug anything connected to the board.</li></ul>`,
+  };
+}
+// The same for a message box under the network list.
+function showTrouble(e) {
+  const x = explain(e);
+  msg($('wifi-result'), x.tips || esc(x.text), x.tips ? 'warn' : 'err');
+  return x;
+}
+
 // Progress for the Wi-Fi tab ("Opening the port…"): shown under the device
 // while choosing it, next to the scan button otherwise.
 let stepEl = 'scan-status';
@@ -906,6 +947,7 @@ async function wifiJoined(w, advance) {
 async function chooseDevice({ afterInstall = false } = {}) {
   setDevice('busy', 'Connecting…', 'Opening the USB port…');
   stepEl = 'dev-sub';
+  if (htmlOf($('wifi-result'))) swap($('wifi-result'), '', { html: true });
   try {
     await openSerial();
     step('Waiting for Lumen OS…');
@@ -929,7 +971,9 @@ async function chooseDevice({ afterInstall = false } = {}) {
     pickNet(null);
     await closeSerial();
     port = null;                      // so "Try Again" asks for the port
-    setDevice('error', 'Could Not Reach the Device', e.message || String(e));
+    const x = explain(e);
+    if (x.tips) showTrouble(e);
+    setDevice('error', x.title, x.text);
   }
 }
 
@@ -969,6 +1013,8 @@ async function openSerial() {
     try { port = await navigator.serial.requestPort(); } catch { throw new Error('No port was chosen.'); }
     usbOtg = false;
   }
+  dips = [];
+  heard = '';
   if (!port.readable) {
     step('Opening the port…');
     await withTimeout(port.open({ baudRate: 115200 }), 5000,
@@ -986,6 +1032,7 @@ async function openSerial() {
         if (done) break;
         const t = dec.decode(value, { stream: true });
         serialBuf = (serialBuf + t).slice(-20000);
+        listen(t);
         log(t);
       }
     } catch { /* port closed */ }
@@ -1005,9 +1052,10 @@ async function waitPrompt(maxMs = 12000) {
     await send('\r');
     for (let i = 0; i < 8; i++) {
       await sleep(100);
+      checkPower();
       if (/>>> ?$/.test(serialBuf.replace(/\r/g, '').trimEnd() + ' ') || serialBuf.includes('>>> ')) return;
     }
-    if (!asked && Date.now() - t0 > 3000 && !allowStop) {
+    if (!asked && Date.now() - t0 > 3000 && !allowStop && !dips.length && recent(losses).length < 2) {
       asked = true;
       const ok = await dialog({ title: 'A Program Seems to Be Running', text: 'The device is running a Python program, so it cannot answer right now. Stop the program to continue? (It starts again at the next restart if it runs at boot.)', ok: 'Stop It', cancel: 'Cancel' });
       if (!ok) throw new Error('Cancelled: the program on the device was left running.');
@@ -1037,6 +1085,7 @@ async function replRun(code, waitMs = 4000) {
   await send(`print('<<'+'L>>');${code};print('<<'+'E>>')\r`);
   for (let t = 0; t < waitMs; t += 100) {
     await sleep(100);
+    checkPower();
     const m = serialBuf.match(/<<L>>\r?\n([\s\S]*?)<<E>>/);
     if (m) return m[1].trim();
     const err = serialBuf.match(/Traceback[\s\S]*?\n(\w+Error[^\r\n]*)/);
@@ -1142,7 +1191,7 @@ $('wifi-scan').onclick = async () => {
   } catch (e) {
     swap($('scan-status'), '');
     reveal($('nets'), false);
-    msg($('wifi-result'), esc(e.message), 'err');
+    showTrouble(e);
   } finally {
     btn.disabled = false;
   }
@@ -1170,7 +1219,7 @@ $('wifi-form').onsubmit = async (e) => {
     await sleep(2000);                // (it leaves the old network first)
     await checkWifi();
   } catch (err) {
-    msg($('wifi-result'), esc(err.message), 'err');
+    showTrouble(err);
   } finally {
     setSaving(false);
     step('');
@@ -1205,7 +1254,7 @@ $('wifi-result').addEventListener('click', async (ev) => {
   if (!b || saving) return;
   b.disabled = true;
   setSaving(true);
-  try { await checkWifi(); } catch (err) { msg($('wifi-result'), esc(err.message || err), 'err'); } finally { setSaving(false); step(''); }
+  try { await checkWifi(); } catch (err) { showTrouble(err); } finally { setSaving(false); step(''); }
 });
 
 // Set the device's clock and time zone from this computer (it has no
